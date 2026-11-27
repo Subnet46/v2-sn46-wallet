@@ -9,17 +9,17 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
-use sn46_types::money::{Hold, Lease, Settled};
+use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
+use sn46_types::money::{Funding, Hold, Lease, Settled};
 use sn46_types::outcome::Settlement;
 use sn46_wallet::book::{
     ACTIVE_LEASES_MAX, Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
     LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Released, SettlePath,
 };
-use sn46_wallet::record::{LeasePart, ReturnRecord, SettleRecord};
+use sn46_wallet::record::{LeasePart, LeaseReturn, SettlementRecord};
 use sn46_wallet::sizing::Sizing;
 
-use super::{Bytes, HoldMeta, caller, card, charge, provider, request, served, slot};
+use super::{Bytes, HoldMeta, caller, card, charge, facts, provider, request, served, slot};
 
 const CUSTOMERS: u64 = 5;
 
@@ -63,6 +63,8 @@ struct MAccount {
     token_high: u64,
     expires_high: u64,
     last_hold: Option<u64>,
+    pending_call: Option<u64>,
+    pending_since: u64,
 }
 
 impl MAccount {
@@ -145,6 +147,8 @@ struct Model {
     accounts: BTreeMap<u64, MAccount>,
     holds: BTreeMap<RequestId, MHold>,
     recent: VecDeque<(RequestId, Settled)>,
+    /// The id the next lease call gets.
+    next_call: u64,
     now: u64,
 }
 
@@ -162,25 +166,65 @@ impl Model {
         Some(self.accounts.entry(customer).or_default())
     }
 
+    fn refused_call(call_id: u64, next_call: u64) -> GrantRefusal {
+        if call_id < next_call { GrantRefusal::RepeatedCall } else { GrantRefusal::UnaskedCall }
+    }
+
+    /// The book's `ask`: the pending call, or a new one; none without room for the customer.
+    fn ask(&mut self, customer: u64, now: u64) -> Option<u64> {
+        let now = self.tick(now);
+        let next = self.next_call;
+        let account = self.account_or_new(customer)?;
+        if let Some(call) = account.pending_call {
+            return Some(call);
+        }
+        account.pending_call = Some(next);
+        account.pending_since = now;
+        self.next_call = next + 1;
+        Some(next)
+    }
+
+    /// What the book's `want_more` did, when it asked: the same call again, or the next new one.
+    fn asked(&mut self, customer: u64, call_id: u64) {
+        let next = self.next_call;
+        let now = self.now;
+        let account = self.accounts.get_mut(&customer).expect("want_more asks for known customers");
+        match account.pending_call {
+            Some(pending) => assert_eq!(call_id, pending, "unanswered: asked again under its id"),
+            None => {
+                assert_eq!(call_id, next, "a new call takes the next id");
+                account.pending_call = Some(call_id);
+                account.pending_since = now;
+                self.next_call = next + 1;
+            }
+        }
+    }
+
     fn grant(&mut self, lease: Lease, now: u64) -> MGrant {
         let now = self.tick(now);
         let margin = self.config.expiry_margin_millis;
         if lease.token == 0 {
             return MGrant::Refused(GrantRefusal::ZeroToken, false);
         }
-        let Some(account) = self.account_or_new(lease.customer.get()) else {
-            return MGrant::Refused(GrantRefusal::TooManyCustomers, true);
+        let next_call = self.next_call;
+        let Some(account) = self.accounts.get_mut(&lease.customer.get()) else {
+            return MGrant::Refused(Self::refused_call(lease.call_id, next_call), false);
         };
+        if account.pending_call != Some(lease.call_id) {
+            return MGrant::Refused(Self::refused_call(lease.call_id, next_call), false);
+        }
+        account.pending_call = None;
+        let expires = now.saturating_add(u64::from(lease.lifetime_millis));
         if lease.token <= account.token_high {
             return MGrant::Refused(GrantRefusal::StaleToken, false);
         }
         account.token_high = lease.token;
-        account.expires_high = account.expires_high.max(lease.expires_at.get());
+        account.expires_high = account.expires_high.max(expires);
         let amount = lease.amount.units().get();
         if amount == 0 {
             return MGrant::Empty;
         }
-        if lease.expires_at.get() <= now.saturating_add(margin) {
+        if expires <= now.saturating_add(margin) {
             return MGrant::Refused(GrantRefusal::AlreadyExpired, true);
         }
         if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
@@ -192,7 +236,7 @@ impl Model {
         account.leases.push(MLease {
             token: lease.token,
             amount,
-            expires: lease.expires_at.get(),
+            expires,
             active: true,
             available: u128::from(amount),
             held: 0,
@@ -312,11 +356,12 @@ impl Model {
     }
 
     /// (leases expired, holds reaped, customers idled, accounts pruned)
-    fn expire(&mut self, now: u64) -> (u32, u32, u32, u32) {
+    fn expire(&mut self, now: u64) -> (u32, u32, u32, u32, u32) {
         let now = self.tick(now);
         let (margin, drain) = (self.config.expiry_margin_millis, self.config.drain_millis_max);
         let idle_millis = self.config.sizing.idle_millis;
-        let (mut expired, mut idled, mut pruned) = (0, 0, 0);
+        let (mut expired, mut idled, mut pruned, mut retired) = (0, 0, 0, 0);
+        let timeout = self.config.call_timeout_millis;
         let mut overdue = Vec::new();
         let customers: Vec<u64> = self.accounts.keys().copied().collect();
         for customer in customers {
@@ -326,6 +371,12 @@ impl Model {
                     lease.retire();
                     expired += 1;
                 }
+            }
+            if account.pending_call.is_some()
+                && now >= account.pending_since.saturating_add(timeout)
+            {
+                account.pending_call = None;
+                retired += 1;
             }
             if account.leases.iter().any(|l| l.active) && account.idle(idle_millis, now) {
                 account.leases.iter_mut().filter(|l| l.active).for_each(MLease::retire);
@@ -337,6 +388,7 @@ impl Model {
                 }
             }
             if account.leases.is_empty()
+                && account.pending_call.is_none()
                 && account.idle(idle_millis, now)
                 && now > account.expires_high.saturating_add(margin)
             {
@@ -362,7 +414,7 @@ impl Model {
                 account.close(&hold.parts, 0);
             }
         }
-        (expired, reaped, idled, pruned)
+        (expired, reaped, idled, pruned, retired)
     }
 
     /// (customer, token, amount, last), in the order the book hands them out.
@@ -417,7 +469,7 @@ impl LedgerEye {
             entry.2 = true;
         }
     }
-    fn settle(&mut self, record: &SettleRecord) {
+    fn settle(&mut self, record: &SettlementRecord) {
         let fields = record.fields();
         for part in fields.parts {
             if part.token != 0 {
@@ -426,7 +478,7 @@ impl LedgerEye {
             }
         }
     }
-    fn ret(&mut self, record: &ReturnRecord) {
+    fn ret(&mut self, record: &LeaseReturn) {
         let f = record.fields();
         self.used(f.customer.get(), f.token, u128::from(f.amount.units().get()), f.last);
     }
@@ -450,6 +502,7 @@ fn config(b: &mut Bytes<'_>) -> BookConfig {
         settled_recent_max: b.below(9) as u32,
         expiry_margin_millis: b.below(4),
         drain_millis_max: b.below(21),
+        call_timeout_millis: b.below(30),
         sizing: Sizing {
             window_millis: 1 + b.below(8),
             horizon_windows: 1 + b.below(3) as u32,
@@ -482,16 +535,29 @@ impl Run {
             3 => b.u64(),
             _ => high.saturating_add(1),
         };
-        let expires_at = match b.u8() % 6 {
-            0 => u64::MAX,
-            1 => b.below(40),
-            _ => self.now.saturating_add(b.below(40)),
+        let lifetime_millis = match b.u8() % 6 {
+            0 => u32::MAX,
+            1 => 0,
+            _ => u32::try_from(b.below(40)).unwrap(),
+        };
+        // Mostly the call the book awaits; sometimes an earlier or a never-made one, so repeats
+        // and unasked grants are explored.
+        let call_id = match b.u8() % 8 {
+            0 => b.below(self.model.next_call.saturating_add(2)),
+            1 => b.u64(),
+            _ => {
+                let got = self.book.ask(CustomerId::new(customer), UnixMillis::new(0));
+                assert_eq!(got, self.model.ask(customer, 0));
+                got.unwrap_or(u64::MAX)
+            }
         };
         let lease = Lease {
             customer: CustomerId::new(customer),
+            funding: Funding::Cash,
             amount: charge(b.amount()),
-            expires_at: UnixMillis::new(expires_at),
+            lifetime_millis,
             token,
+            call_id,
         };
         let got = self.book.grant(lease, UnixMillis::new(self.now));
         let want = self.model.grant(lease, self.now);
@@ -586,7 +652,7 @@ impl Run {
 
     fn settle(&mut self, b: &mut Bytes<'_>) {
         let Some((hold, meta)) = self.pick(b) else { return };
-        let settlement = Settlement::new(hold, slot(), provider(b.u8()), served(b));
+        let settlement = Settlement::new(hold, facts(slot(), provider(b.u8())), served(b));
         let computed = settlement.compute();
         let got = self.book.settle(settlement, UnixMillis::new(self.now));
         let (path, parts, stored) = self.model.settle(&meta, computed, self.now);
@@ -708,12 +774,13 @@ pub fn run(data: &[u8]) {
     let mut b = Bytes::new(data);
     let config = config(&mut b);
     let mut run = Run {
-        book: LeaseBook::new(config),
+        book: LeaseBook::new(config, RouterInstance::new(1), 1),
         model: Model {
             config,
             accounts: BTreeMap::new(),
             holds: BTreeMap::new(),
             recent: VecDeque::new(),
+            next_call: 1,
             now: 0,
         },
         eye: LedgerEye::default(),
@@ -735,8 +802,9 @@ pub fn run(data: &[u8]) {
                 let want = run.book.want_more(CustomerId::new(customer), UnixMillis::new(run.now));
                 run.model.tick(run.now);
                 if let Some(want) = want {
-                    assert!(want.units().get() > 0, "asking for nothing is not asking");
+                    assert!(want.amount.units().get() > 0, "asking for nothing is not asking");
                     assert!(run.model.accounts.contains_key(&customer));
+                    run.model.asked(customer, want.call_id);
                 }
             }
             11 => {
@@ -753,6 +821,7 @@ pub fn run(data: &[u8]) {
                     got.holds_reaped,
                     got.customers_idled,
                     got.accounts_pruned,
+                    got.calls_retired,
                 );
                 assert_eq!(got, want);
             }

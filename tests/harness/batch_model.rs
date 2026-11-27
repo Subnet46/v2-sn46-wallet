@@ -6,22 +6,23 @@
 //! same batch, a settlement whose hold was admitted through `can_admit` always finds room, and
 //! once the failures stop everything pushed reaches the ledger exactly once, in order.
 
-use sn46_types::ids::{CustomerId, UnixMillis};
+use sn46_types::ids::{CustomerId, RouterInstance, UnixMillis};
 use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
-use sn46_wallet::record::{Body, ReturnFields, ReturnRecord, Seq, SpoolRecord};
+use sn46_wallet::record::{Body, LeaseReturn, LeaseReturnFields, Seq, SpoolRecord};
 use sn46_wallet::spool::{Segments, SegmentsConfig};
 
 use super::{Bytes, charge};
 
 fn body(n: u64) -> Body {
-    let fields = ReturnFields {
+    let fields = LeaseReturnFields {
         customer: CustomerId::new(n),
+        router: RouterInstance::new(1),
         token: n + 1,
         amount: charge(n),
         last: false,
         at: UnixMillis::new(0),
     };
-    Body::Return(ReturnRecord::new(fields).unwrap())
+    Body::Return(LeaseReturn::new(fields).unwrap())
 }
 
 struct Run {

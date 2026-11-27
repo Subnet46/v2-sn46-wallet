@@ -33,13 +33,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
+use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::{Funding, Hold, HoldOutcome, Lease, Settled};
 use sn46_types::outcome::Settlement;
 use sn46_types::request::Caller;
 use sn46_types::units::{Charge, RateCard};
 
-use crate::record::{LeasePart, PARTS_MAX, ReturnFields, ReturnRecord, SettleFields, SettleRecord};
+use crate::record::{
+    LeasePart, LeaseReturn, LeaseReturnFields, PARTS_MAX, SettlementFields, SettlementRecord,
+};
 use crate::sizing::{self, Demand, Sizing};
 use crate::{charge_of, units_of};
 
@@ -65,12 +67,15 @@ pub struct BookConfig {
     pub customers_max: u32,
     /// Settled request ids remembered, to answer a repeated settlement from memory.
     pub settled_recent_max: u32,
-    /// A lease stops admitting this long before `expires_at`: the router's clock and the
-    /// ledger's are not the same clock.
+    /// A lease stops admitting this long before its lifetime ends: the lease left the ledger
+    /// before it arrived here.
     pub expiry_margin_millis: u64,
-    /// How long after `expires_at` a hold may stay open before it is reaped (rule R6). Set it
+    /// How long after its lease expires a hold may stay open before it is reaped (rule R6). Set it
     /// above the longest stream the router allows.
     pub drain_millis_max: u64,
+    /// A lease call with no answer this long after it was opened is retired, so its customer can
+    /// be forgotten. Well above the lease client's retries.
+    pub call_timeout_millis: u64,
     pub sizing: Sizing,
 }
 
@@ -82,6 +87,7 @@ impl BookConfig {
         settled_recent_max: 65_536,
         expiry_margin_millis: 2_000,
         drain_millis_max: 900_000,
+        call_timeout_millis: 10_000,
         sizing: Sizing::RECOMMENDED,
     };
 }
@@ -97,6 +103,8 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy)]
 struct LeaseState {
     lease: Lease,
+    /// When it stops admitting, on the router's monotonic clock: arrival plus its lifetime (O3).
+    expires_at_millis: u64,
     phase: Phase,
     available: u64,
     held: u64,
@@ -179,6 +187,10 @@ struct Account {
     wanted: u64,
     /// After a short grant: no asking before this time.
     quiet_until_millis: u64,
+    /// The lease call this book is waiting on, by its id. A grant is taken only for it (O4).
+    pending_call: Option<u64>,
+    /// When the pending call was opened, on the book's clock.
+    pending_since_millis: u64,
 }
 
 impl Account {
@@ -314,12 +326,16 @@ pub enum GrantRefusal {
     ZeroToken,
     /// R4: at or below the newest token seen. A duplicate delivery: ignore it, return nothing.
     StaleToken,
-    /// Already past `expires_at` (less the margin) on arrival.
+    /// A call this book made and has already had its answer for, or retired unanswered: a
+    /// repeated or late delivery. Nothing is taken and nothing is returned; the first delivery
+    /// was the real one (O4).
+    RepeatedCall,
+    /// A call this book never made, or not for this customer. Nothing is taken or returned.
+    UnaskedCall,
+    /// Its lifetime is within the margin on arrival.
     AlreadyExpired,
     /// `LEASES_PER_CUSTOMER_MAX` leases are still draining.
     TooManyLeases,
-    /// `customers_max` customers are known.
-    TooManyCustomers,
 }
 
 /// What `grant` did with a lease.
@@ -333,7 +349,7 @@ pub enum Granted {
     /// return, or its money stays out of circulation until the ledger's sweeper finds it.
     Refused {
         reason: GrantRefusal,
-        give_back: Option<ReturnRecord>,
+        give_back: Option<LeaseReturn>,
     },
 }
 
@@ -353,7 +369,7 @@ pub enum SettlePath {
 pub struct SettleOutcome {
     pub settled: Settled,
     /// What to append to the spool. `None` only for a repeat.
-    pub record: Option<SettleRecord>,
+    pub record: Option<SettlementRecord>,
     pub path: SettlePath,
 }
 
@@ -371,6 +387,8 @@ pub struct Expired {
     pub holds_reaped: u32,
     pub customers_idled: u32,
     pub accounts_pruned: u32,
+    /// Lease calls retired unanswered.
+    pub calls_retired: u32,
 }
 
 /// Counts since the book was made. `holds_issued` equals the three ways a hold closes plus the
@@ -400,14 +418,27 @@ pub struct LeaseView {
     pub returned: u64,
 }
 
+/// A lease call to send: how much, under which id (the ledger answers one id once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseAsk {
+    pub amount: Charge,
+    pub call_id: u64,
+}
+
 /// The in-memory state for all customers on one router. See the module comment for the rules.
 #[derive(Debug)]
 pub struct LeaseBook {
     config: BookConfig,
+    /// This router, named in every record it writes.
+    router: RouterInstance,
     accounts: BTreeMap<CustomerId, Account>,
     holds: BTreeMap<RequestId, HoldEntry>,
     recent: BTreeMap<RequestId, Settled>,
     recent_order: VecDeque<RequestId>,
+    /// The id the next lease call gets. Ids only rise, so a repeated delivery is told from an
+    /// unasked one with no memory of past calls; the router starts them where no earlier boot's
+    /// can be (P0 §4).
+    next_call: u64,
     /// Customers with something for `take_returns`.
     dirty: BTreeSet<CustomerId>,
     now_millis: u64,
@@ -415,15 +446,19 @@ pub struct LeaseBook {
 }
 
 impl LeaseBook {
-    pub fn new(config: BookConfig) -> Self {
+    /// `first_call`: the id of this boot's first lease call, above any earlier boot's (the
+    /// router derives it from its boot time).
+    pub fn new(config: BookConfig, router: RouterInstance, first_call: u64) -> Self {
         config.sizing.debug_check();
         debug_assert!(config.holds_max > 0, "a book that can hold nothing is a mistake");
         Self {
             config,
+            router,
             accounts: BTreeMap::new(),
             holds: BTreeMap::new(),
             recent: BTreeMap::new(),
             recent_order: VecDeque::new(),
+            next_call: first_call,
             dirty: BTreeSet::new(),
             now_millis: 0,
             counters: Counters::default(),
@@ -454,6 +489,21 @@ impl LeaseBook {
         Some(self.accounts.entry(customer).or_default())
     }
 
+    /// Only the call the book is waiting on is answered, once: a replay of an earlier answer
+    /// finds no pending call however long ago it was, so returned money cannot come back.
+    fn take_call(&mut self, lease: &Lease) -> Result<(), GrantRefusal> {
+        let next = self.next_call;
+        let account = self.accounts.get_mut(&lease.customer);
+        match account {
+            Some(account) if account.pending_call == Some(lease.call_id) => {
+                account.pending_call = None;
+                Ok(())
+            }
+            _ if lease.call_id < next => Err(GrantRefusal::RepeatedCall),
+            _ => Err(GrantRefusal::UnaskedCall),
+        }
+    }
+
     /// Take a lease the ledger granted.
     pub fn grant(&mut self, lease: Lease, now: UnixMillis) -> Granted {
         let now = self.tick(now);
@@ -467,30 +517,38 @@ impl LeaseBook {
     }
 
     fn grant_inner(&mut self, lease: Lease, now: u64) -> Granted {
+        let router = self.router;
         let refuse = |reason, returnable: bool| {
-            let whole = ReturnFields {
+            let whole = LeaseReturnFields {
                 customer: lease.customer,
+                router,
                 token: lease.token,
                 amount: lease.amount,
                 last: true,
                 at: UnixMillis::new(now),
             };
-            let give_back = if returnable { ReturnRecord::new(whole).ok() } else { None };
+            let give_back = if returnable { LeaseReturn::new(whole).ok() } else { None };
             Granted::Refused { reason, give_back }
         };
         if lease.token == 0 {
             return refuse(GrantRefusal::ZeroToken, false);
         }
+        if let Err(reason) = self.take_call(&lease) {
+            return refuse(reason, false);
+        }
         let margin = self.config.expiry_margin_millis;
         let interval = self.config.sizing.ask_interval_millis;
-        let Some(account) = self.account_or_new(lease.customer) else {
-            return refuse(GrantRefusal::TooManyCustomers, true);
+        let Some(account) = self.accounts.get_mut(&lease.customer) else {
+            // `take_call` found the account: it has a pending call, so it is never pruned.
+            debug_assert!(false, "an awaited call has an account");
+            return refuse(GrantRefusal::UnaskedCall, false);
         };
         if lease.token <= account.token_high {
             return refuse(GrantRefusal::StaleToken, false);
         }
+        let expires_at_millis = now.saturating_add(u64::from(lease.lifetime_millis));
         account.token_high = lease.token;
-        account.expires_high = account.expires_high.max(lease.expires_at.get());
+        account.expires_high = account.expires_high.max(expires_at_millis);
         if units_of(lease.amount) < account.wanted {
             // The ledger gave less than was asked: the balance is running out. Do not ask
             // again at once; after a grant of nothing, wait four times as long.
@@ -502,7 +560,7 @@ impl LeaseBook {
         if units_of(lease.amount) == 0 {
             return Granted::Empty;
         }
-        if lease.expires_at.get() <= now.saturating_add(margin) {
+        if expires_at_millis <= now.saturating_add(margin) {
             return refuse(GrantRefusal::AlreadyExpired, true);
         }
         if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
@@ -517,6 +575,7 @@ impl LeaseBook {
         debug_assert!(account.leases.last().is_none_or(|l| l.lease.token < lease.token));
         account.leases.push(LeaseState {
             lease,
+            expires_at_millis,
             phase: Phase::Active,
             available: units_of(lease.amount),
             held: 0,
@@ -606,7 +665,7 @@ impl LeaseBook {
         self.remember(settlement.request(), computed);
         self.refresh_dirty(customer);
         self.debug_check_customer(customer);
-        let record = settle_record(&settlement, computed, parts, now);
+        let record = settle_record(&settlement, computed, parts, self.router, now);
         debug_assert!(record.is_some(), "a computed settlement is always a valid record");
         SettleOutcome { settled: computed, record, path }
     }
@@ -675,7 +734,7 @@ impl LeaseBook {
     ///
     /// The caller keeps ONE lease request in flight per customer and applies grants in the
     /// order the ledger issued them (rule R4 treats an out-of-order token as a duplicate).
-    pub fn want_more(&mut self, customer: CustomerId, now: UnixMillis) -> Option<Charge> {
+    pub fn want_more(&mut self, customer: CustomerId, now: UnixMillis) -> Option<LeaseAsk> {
         let shown = now.get();
         let now = self.tick(now);
         let sizing = self.config.sizing;
@@ -695,7 +754,36 @@ impl LeaseBook {
         let want = sizing::want(&sizing, &account.demand, account.available(), now)?;
         debug_assert!(want > 0, "asking for nothing is not asking");
         account.wanted = want;
-        Some(charge_of(want))
+        // Still waiting: ask again under the same id, so the ledger answers with the grant it may
+        // already have made (O4). Otherwise a new call.
+        let call_id = match account.pending_call {
+            Some(pending) => pending,
+            None => {
+                let call_id = self.next_call;
+                self.next_call = self.next_call.saturating_add(1);
+                account.pending_call = Some(call_id);
+                account.pending_since_millis = now;
+                call_id
+            }
+        };
+        Some(LeaseAsk { amount: charge_of(want), call_id })
+    }
+
+    /// Opens a lease call for `customer` outside the sizing rule (start-up, tests): the id a
+    /// grant must carry to be taken. The pending call when there is one; `None` when the book
+    /// has no room for another customer. Stamped with `now`, not the last time the book saw, so
+    /// a call opened after a quiet spell is not retired at once.
+    pub fn ask(&mut self, customer: CustomerId, now: UnixMillis) -> Option<u64> {
+        let now = self.tick(now);
+        let next = self.next_call;
+        let account = self.account_or_new(customer)?;
+        if let Some(call_id) = account.pending_call {
+            return Some(call_id);
+        }
+        account.pending_call = Some(next);
+        account.pending_since_millis = now;
+        self.next_call = next.saturating_add(1);
+        Some(next)
     }
 
     /// Stop using this customer's leases: what is not held goes back (collect it with
@@ -722,7 +810,7 @@ impl LeaseBook {
         };
         let mut expired = 0u32;
         for lease in account.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
-            if lease.lease.expires_at.get() <= now.saturating_add(margin) {
+            if lease.expires_at_millis <= now.saturating_add(margin) {
                 lease.retire();
                 expired = expired.saturating_add(1);
             }
@@ -745,6 +833,16 @@ impl LeaseBook {
             done.leases_expired =
                 done.leases_expired.saturating_add(self.expire_customer(customer, now));
             let Some(account) = self.accounts.get_mut(&customer) else { continue };
+            // A call that was never answered is retired. A grant that turns up later for it is
+            // refused like a repeat and takes nothing: the ledger's lease for it stays with this
+            // router and comes back once its spool is replayed (sweeper), so money is stranded
+            // for a while, never doubled.
+            let deadline =
+                account.pending_since_millis.saturating_add(self.config.call_timeout_millis);
+            if account.pending_call.is_some() && now >= deadline {
+                account.pending_call = None;
+                done.calls_retired = done.calls_retired.saturating_add(1);
+            }
             if account.active() > 0 && account.demand.idle(&sizing, now) {
                 account.leases.iter_mut().filter(|l| l.phase == Phase::Active).for_each(|l| {
                     l.retire();
@@ -753,12 +851,13 @@ impl LeaseBook {
             }
             let drain = self.config.drain_millis_max;
             for lease in account.leases.iter().filter(|l| l.held > 0) {
-                let deadline = lease.lease.expires_at.get().saturating_add(drain);
+                let deadline = lease.expires_at_millis.saturating_add(drain);
                 if lease.phase == Phase::Draining && now >= deadline {
                     overdue.push((customer, lease.lease.token));
                 }
             }
             let forgettable = account.leases.is_empty()
+                && account.pending_call.is_none()
                 && account.demand.idle(&sizing, now)
                 && now > account.expires_high.saturating_add(self.config.expiry_margin_millis);
             if forgettable {
@@ -798,7 +897,7 @@ impl LeaseBook {
 
     /// Collect up to `max` returns for the spool, removing the leases that are finished. A
     /// return handed out here is the caller's to deliver: the book counts it as returned.
-    pub fn take_returns(&mut self, max: u32, out: &mut Vec<ReturnRecord>) -> u32 {
+    pub fn take_returns(&mut self, max: u32, out: &mut Vec<LeaseReturn>) -> u32 {
         let at = UnixMillis::new(self.now_millis);
         let mut taken = 0u32;
         while taken < max {
@@ -815,8 +914,9 @@ impl LeaseBook {
                     index = index.saturating_add(1);
                     continue;
                 }
-                let fields = ReturnFields {
+                let fields = LeaseReturnFields {
                     customer,
+                    router: self.router,
                     token: lease.lease.token,
                     amount: charge_of(lease.returning),
                     last: lease.closable(),
@@ -832,7 +932,7 @@ impl LeaseBook {
                 } else {
                     index = index.saturating_add(1);
                 }
-                match ReturnRecord::new(fields) {
+                match LeaseReturn::new(fields) {
                     Ok(record) => out.push(record),
                     Err(_) => debug_assert!(false, "a lease in the book has a non-zero token"),
                 }
@@ -851,11 +951,13 @@ fn settle_record(
     settlement: &Settlement,
     computed: Settled,
     parts: [LeasePart; PARTS_MAX],
+    router: RouterInstance,
     now: u64,
-) -> Option<SettleRecord> {
+) -> Option<SettlementRecord> {
     let hold = settlement.hold();
+    let facts = settlement.attempt();
     computed.debug_check(hold.amount());
-    SettleRecord::new(SettleFields {
+    SettlementRecord::new(SettlementFields {
         request: hold.request(),
         caller: hold.caller(),
         held: hold.amount(),
@@ -866,10 +968,18 @@ fn settle_record(
         parts,
         served: *settlement.served(),
         funding: hold.funding(),
-        slot: settlement.slot(),
-        provider: settlement.provider(),
+        attempt: facts.attempt,
+        router,
+        payee: facts.payee,
+        slot: facts.slot,
+        group: facts.group,
+        provider: facts.provider,
         model: hold.rate().model(),
         rate_version: hold.rate().version(),
+        ttft_ms: facts.ttft_ms,
+        tokens_per_sec: facts.tokens_per_sec,
+        hedge: facts.hedge,
+        recovered: false,
         at: UnixMillis::new(now),
     })
     .ok()

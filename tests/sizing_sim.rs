@@ -9,10 +9,11 @@
 #![allow(clippy::manual_is_multiple_of)]
 
 use sn46_types::ids::{
-    CustomerId, Hotkey, KeyId, Model, Provider, RateVersion, RequestId, SlotId, SlotNo, UnixMillis,
+    AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId,
+    RouterInstance, SlotId, SlotNo, Uid, UnixMillis,
 };
 use sn46_types::money::{Funding, Hold, Lease};
-use sn46_types::outcome::{Served, Settlement};
+use sn46_types::outcome::{AttemptFacts, Served, Settlement};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, PerToken, Rate, RateCard, Tokens, Units};
 use sn46_wallet::book::{Admission, BookConfig, Granted, HoldRequest, LeaseBook};
@@ -97,7 +98,7 @@ impl Sim {
         let routers = rates
             .iter()
             .map(|&rate| Router {
-                book: LeaseBook::new(config),
+                book: LeaseBook::new(config, RouterInstance::new(1), 1),
                 streams: Vec::new(),
                 rate,
                 carry: 0,
@@ -136,7 +137,7 @@ impl Sim {
             }
             Rule::Recommended { grant, .. } => {
                 let Some(want) = self.routers[r].book.want_more(CUSTOMER, now) else { return };
-                let want = want.units().get();
+                let want = want.amount.units().get();
                 // The ledger divides among the routers that asked for this customer lately.
                 self.asked[r] = Some(self.now);
                 let lately = |at: &Option<u64>| at.is_some_and(|at| self.now - at < 10_000);
@@ -149,11 +150,15 @@ impl Sim {
         self.out.lease_calls += 1;
         self.free -= granted;
         self.tokens[r] += 1;
+        // The call the book awaits (opened by `want_more`, or now for the fixed rules).
+        let call_id = self.routers[r].book.ask(CUSTOMER, UnixMillis::new(0)).unwrap();
         let lease = Lease {
             customer: CUSTOMER,
+            funding: Funding::Cash,
             amount: Amount::new(Units::new(granted)),
-            expires_at: UnixMillis::new(self.now + LEASE_MILLIS),
+            lifetime_millis: u32::try_from(LEASE_MILLIS).unwrap(),
             token: self.tokens[r],
+            call_id,
         };
         match self.routers[r].book.grant(lease, now) {
             Granted::Accepted | Granted::Empty => {}
@@ -225,7 +230,7 @@ impl Sim {
                 };
                 let served =
                     Served::Completed { provider: Tokens::uncached(0, CHARGE_TOKENS), ours: None };
-                let settlement = Settlement::new(hold, slot, Provider::DeepInfra, served);
+                let settlement = Settlement::new(hold, facts(slot, Provider::DeepInfra), served);
                 let outcome = self.routers[r].book.settle(settlement, now);
                 self.out.charged += outcome.settled.charged.units().get();
             }
@@ -336,15 +341,18 @@ fn a_thousand_small_customers_strand_nothing_once_idle() {
     // 1,000 customers each lease a little, use most of it, and stop. One unit is left in each
     // lease. After the idle time every unit is on its way back to the ledger.
     let sizing = Sizing { idle_millis: 5_000, ..Sizing::RECOMMENDED };
-    let mut book = LeaseBook::new(BookConfig { sizing, ..BookConfig::RECOMMENDED });
+    let mut book =
+        LeaseBook::new(BookConfig { sizing, ..BookConfig::RECOMMENDED }, RouterInstance::new(1), 1);
     let slot = SlotId { hotkey: Hotkey::from_public_key([1; 32]), no: SlotNo::new(1).unwrap() };
     for c in 0..1_000u64 {
         let customer = CustomerId::new(c);
         let lease = Lease {
             customer,
+            funding: Funding::Cash,
             amount: Amount::new(Units::new(101)),
-            expires_at: UnixMillis::new(600_000),
+            lifetime_millis: 600_000,
             token: 1,
+            call_id: book.ask(customer, UnixMillis::new(0)).unwrap(),
         };
         assert_eq!(book.grant(lease, UnixMillis::new(0)), Granted::Accepted);
         let ask = HoldRequest {
@@ -357,8 +365,10 @@ fn a_thousand_small_customers_strand_nothing_once_idle() {
         };
         let Admission::Held(hold) = book.hold(ask) else { panic!("101 covers 100") };
         let served = Served::Completed { provider: Tokens::uncached(0, 100), ours: None };
-        let settled = book
-            .settle(Settlement::new(hold, slot, Provider::DeepInfra, served), UnixMillis::new(2));
+        let settled = book.settle(
+            Settlement::new(hold, facts(slot, Provider::DeepInfra), served),
+            UnixMillis::new(2),
+        );
         assert_eq!(settled.settled.charged.units().get(), 100);
     }
     let stranded: u128 = (0..1_000).map(|c| book.available(CustomerId::new(c))).sum();
@@ -371,4 +381,18 @@ fn a_thousand_small_customers_strand_nothing_once_idle() {
     assert!(returns.iter().all(|r| r.fields().amount.units().get() == 1 && r.fields().last));
     assert_eq!((0..1_000).map(|c| book.available(CustomerId::new(c))).sum::<u128>(), 0);
     book.debug_check();
+}
+
+/// The attempt a test settlement came from: a miner's first attempt, nothing measured.
+fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
+    AttemptFacts {
+        attempt: AttemptNo::FIRST,
+        payee: Payee::Uid(Uid::new(1)),
+        slot: Some(slot),
+        group: 1,
+        provider,
+        ttft_ms: 0,
+        tokens_per_sec: 0,
+        hedge: sn46_types::record::HedgeRole::None,
+    }
 }

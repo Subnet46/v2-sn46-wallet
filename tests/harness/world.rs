@@ -19,20 +19,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
-use sn46_types::money::{Hold, Lease};
+use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
+use sn46_types::money::{Funding, Hold, Lease};
 use sn46_types::outcome::Settlement;
 use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
 use sn46_wallet::book::{
     Admission, BookConfig, Granted, HoldRequest, LeaseBook, Released, SettlePath,
 };
-use sn46_wallet::record::{Body, RECORD_BYTES, Seq, SettleRecord, SpoolRecord};
+use sn46_wallet::record::{Body, RECORD_BYTES, Seq, SettlementRecord, SpoolRecord};
 use sn46_wallet::sizing::{GrantAsk, GrantRule, Sizing, grant_amount};
 use sn46_wallet::spool::{
     Applied, Mode, SegmentHeader, Segments, SegmentsConfig, Sink, Verdict, replay, scan,
 };
 
-use super::{Bytes, HoldMeta, caller, card, charge, provider, request, served, slot};
+use super::{Bytes, HoldMeta, caller, card, charge, facts, provider, request, served, slot};
 
 const ROUTERS: usize = 3;
 const CUSTOMERS: u64 = 2;
@@ -52,8 +52,8 @@ struct Ledger {
     /// (router, customer, token)
     rows: BTreeMap<(usize, u64, u64), Row>,
     tokens: BTreeMap<(usize, u64), u64>,
-    /// request id -> (the first record under that id, what was collected for it)
-    charges: BTreeMap<RequestId, (SettleRecord, u64)>,
+    /// (request id, attempt) -> (the first record under that identity, what was collected)
+    charges: BTreeMap<(RequestId, sn46_types::ids::AttemptNo), (SettlementRecord, u64)>,
     collected: BTreeMap<u64, u128>,
     /// Charges no lease covered and the free balance could not pay: on us.
     uncollected: u128,
@@ -76,7 +76,7 @@ impl Ledger {
         }
     }
 
-    fn lease(&mut self, router: usize, customer: u64, want: u64, now: u64, live: u32) -> Lease {
+    fn lease(&mut self, router: usize, customer: u64, want: u64, live: u32) -> Lease {
         let free = self.free.entry(customer).or_default();
         let ask = GrantAsk { want_units: want, free_units: *free, routers: live };
         let granted = grant_amount(&GrantRule { share_divisor: 2, whole_below_units: 8 }, ask);
@@ -88,9 +88,12 @@ impl Ledger {
         }
         Lease {
             customer: CustomerId::new(customer),
+            funding: Funding::Cash,
             amount: charge(granted),
-            expires_at: UnixMillis::new(now.saturating_add(LEASE_MILLIS)),
+            lifetime_millis: u32::try_from(LEASE_MILLIS).unwrap(),
             token: *token,
+            // One book per router: customer and token name the call within it.
+            call_id: customer << 32 | *token,
         }
     }
 
@@ -100,10 +103,10 @@ impl Ledger {
         row
     }
 
-    fn settle(&mut self, router: usize, record: &SettleRecord) -> Applied {
+    fn settle(&mut self, router: usize, record: &SettlementRecord) -> Applied {
         let fields = record.fields();
         let customer = fields.caller.customer.get();
-        if let Some((stored, _)) = self.charges.get(&fields.request) {
+        if let Some((stored, _)) = self.charges.get(&(fields.request, fields.attempt)) {
             // Same request id again: nothing moves. What the second router took from its own
             // lease stays in that lease and comes back when the lease is closed.
             let identical = stored == record;
@@ -129,7 +132,7 @@ impl Ledger {
             assert_eq!(collected, charged, "the leases cover the whole charge or none of it");
         }
         *self.collected.entry(customer).or_default() += u128::from(collected);
-        self.charges.insert(fields.request, (*record, collected));
+        self.charges.insert((fields.request, fields.attempt), (*record, collected));
         Applied::Fresh
     }
 
@@ -229,9 +232,9 @@ struct World {
     now_high: u64,
     next_request: u128,
     /// Every settlement any router produced, by request id.
-    produced: BTreeMap<RequestId, Vec<SettleRecord>>,
+    produced: BTreeMap<(RequestId, sn46_types::ids::AttemptNo), Vec<SettlementRecord>>,
     /// Requests with a settlement that reached a spool file in full.
-    spooled: BTreeSet<RequestId>,
+    spooled: BTreeSet<(RequestId, sn46_types::ids::AttemptNo)>,
     stats: Stats,
 }
 
@@ -294,7 +297,13 @@ impl World {
         Router {
             id,
             alive: true,
-            book: LeaseBook::new(self.book_config),
+            // Call ids start past any earlier boot's, as the router derives them from its boot
+            // time: a restarted router never reuses an id the ledger has already answered.
+            book: LeaseBook::new(
+                self.book_config,
+                RouterInstance::new(1),
+                self.now.saturating_add(1).saturating_mul(1 << 20),
+            ),
             batcher: Batcher::new(self.batch_config, next),
             segments: Segments::new(self.segments_config, next),
             files: Vec::new(),
@@ -318,16 +327,18 @@ impl World {
         // would otherwise fill the customer's sixteen places.
         self.feed(r);
         let now = self.now();
-        let want = match forced {
-            Some(units) => Some(units),
-            None => self.routers[r]
-                .book
+        let book = &mut self.routers[r].book;
+        let ask = match forced {
+            Some(units) => {
+                book.ask(CustomerId::new(customer), UnixMillis::new(0)).map(|call| (units, call))
+            }
+            None => book
                 .want_more(CustomerId::new(customer), now)
-                .map(|w| w.units().get()),
+                .map(|w| (w.amount.units().get(), w.call_id)),
         };
-        let Some(want) = want else { return };
+        let Some((want, call_id)) = ask else { return };
         let live = self.live();
-        let lease = self.ledger.lease(r, customer, want, self.now_high, live);
+        let lease = Lease { call_id, ..self.ledger.lease(r, customer, want, live) };
         let router = &mut self.routers[r];
         match router.book.grant(lease, now) {
             Granted::Accepted | Granted::Empty => {}
@@ -426,7 +437,7 @@ impl World {
             assert!(matches!(released, Released::Freed | Released::Unknown));
             return;
         }
-        let settlement = Settlement::new(hold, slot(), provider(b.u8()), served(b));
+        let settlement = Settlement::new(hold, facts(slot(), provider(b.u8())), served(b));
         let outcome = router.book.settle(settlement, now);
         let Some(record) = outcome.record else {
             assert_eq!(outcome.path, SettlePath::Repeat);
@@ -437,7 +448,7 @@ impl World {
         self.stats.spanning += u64::from(record.fields().parts[1].token != 0);
         self.stats.orphans += u64::from(outcome.path != SettlePath::Tracked);
         assert_eq!(record.request(), meta.request);
-        self.produced.entry(meta.request).or_default().push(record);
+        self.produced.entry((meta.request, record.fields().attempt)).or_default().push(record);
         let body = Body::Settle(record);
         match outcome.path {
             SettlePath::Tracked => {
@@ -512,7 +523,7 @@ impl World {
             if take == RECORD_BYTES
                 && let Body::Settle(settle) = record.body
             {
-                self.spooled.insert(settle.request());
+                self.spooled.insert((settle.request(), settle.fields().attempt));
             }
             if take < RECORD_BYTES {
                 break;
@@ -781,6 +792,9 @@ fn run_inner(data: &[u8], crash_step: Option<usize>) -> (usize, Stats) {
         settled_recent_max: b.below(6) as u32,
         expiry_margin_millis: b.below(3),
         drain_millis_max: b.below(25),
+        // The world's ledger answers every call: nothing is retired here (the book model
+        // covers retirement).
+        call_timeout_millis: u64::MAX,
         sizing: Sizing {
             window_millis: 1 + b.below(8),
             horizon_windows: 1 + b.below(3) as u32,

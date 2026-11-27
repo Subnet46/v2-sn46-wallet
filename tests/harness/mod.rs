@@ -14,10 +14,11 @@ pub mod spool_fuzz;
 pub mod world;
 
 use sn46_types::ids::{
-    CustomerId, Hotkey, KeyId, Model, Provider, RateVersion, RequestId, SlotId, SlotNo,
+    AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId, SlotId,
+    SlotNo, Uid,
 };
 use sn46_types::money::{Funding, Hold};
-use sn46_types::outcome::{FaultSide, Served};
+use sn46_types::outcome::{AttemptFacts, FaultSide, Served};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, Charge, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
 
@@ -90,6 +91,20 @@ pub fn request(id: u128) -> RequestId {
 
 pub fn slot() -> SlotId {
     SlotId { hotkey: Hotkey::from_public_key([7; 32]), no: SlotNo::new(3).unwrap() }
+}
+
+/// The attempt a test settlement came from: a miner's first attempt, nothing measured.
+pub fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
+    AttemptFacts {
+        attempt: AttemptNo::FIRST,
+        payee: Payee::Uid(Uid::new(1)),
+        slot: Some(slot),
+        group: 1,
+        provider,
+        ttft_ms: 0,
+        tokens_per_sec: 0,
+        hedge: sn46_types::record::HedgeRole::None,
+    }
 }
 
 /// Three rate cards: a cheap one (so prices land near small holds), the dearest allowed, and a

@@ -7,10 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
+use sn46_types::ids::{AttemptNo, CustomerId, Payee, RequestId, RouterInstance, Uid, UnixMillis};
+use sn46_types::money::Funding;
 use sn46_wallet::record::{
-    Body, LeasePart, RECORD_BYTES, RecordError, ReturnFields, ReturnRecord, Seq, SettleFields,
-    SettleRecord, SpoolRecord,
+    Body, HedgeRole, LeasePart, LeaseReturn, LeaseReturnFields, RECORD_BYTES, RecordError, Seq,
+    SettlementFields, SettlementRecord, SpoolRecord,
 };
 use sn46_wallet::spool::{
     Applied, HEADER_BYTES, HeaderError, Mode, SegmentHeader, Sink, Verdict, replay, scan,
@@ -27,10 +28,18 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         priced = 0;
     }
     let charged = priced.min(held);
+    // One in five is served by the house: no slot, and the house is owed nothing.
+    let house = b.u8() % 5 == 0;
     let owed = match (served.pays_miner(), served.charges_customer()) {
+        _ if house => 0,
         (false, _) => 0,
         (true, true) => b.amount().min(priced),
         (true, false) => b.amount(),
+    };
+    let (payee, slot) = if house {
+        (Payee::House, None)
+    } else {
+        (Payee::Uid(Uid::new(b.u8().into())), Some(slot()))
     };
     let parts = match b.u8() % 4 {
         _ if charged == 0 => [LeasePart::NONE; 2],
@@ -48,7 +57,7 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         }
         _ => [LeasePart { token: b.u64().max(1), amount: charge(charged) }, LeasePart::NONE],
     };
-    let fields = SettleFields {
+    let fields = SettlementFields {
         request: request(u128::from(b.u64()) << 64 | u128::from(b.u8() % 6)),
         caller: caller(b.u64() % (u64::MAX - 100)),
         held: charge(held),
@@ -58,36 +67,56 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         owed: sn46_types::units::Amount::new(sn46_types::units::Units::new(owed)),
         parts,
         served,
-        funding: if b.flag() {
-            sn46_types::money::Funding::Promo
-        } else {
-            sn46_types::money::Funding::Cash
+        funding: match b.u8() % 3 {
+            0 => Funding::Cash,
+            1 => Funding::Promo,
+            _ => Funding::Canary,
         },
-        slot: slot(),
+        attempt: AttemptNo::from_wire(1 + b.u8() % 4).unwrap(),
+        router: RouterInstance::new(u16::from(b.u8())),
+        payee,
+        slot,
+        group: u16::from(b.u8()),
         provider: provider(b.u8()),
         model: sn46_types::ids::Model::DeepSeekV41Flash,
         rate_version: card(b.u8()).version(),
+        ttft_ms: u32::from(b.u8()) * 100,
+        tokens_per_sec: u32::from(b.u8()),
+        // A lost hedge and a rebuilt record never charge the customer.
+        hedge: if priced == 0 {
+            [HedgeRole::None, HedgeRole::Winner, HedgeRole::Loser][usize::from(b.u8() % 3)]
+        } else {
+            [HedgeRole::None, HedgeRole::Winner][usize::from(b.u8() % 2)]
+        },
+        recovered: priced == 0 && b.flag(),
         at: UnixMillis::new(b.u64()),
     };
-    Body::Settle(SettleRecord::new(fields).expect("built to obey the rules"))
+    Body::Settle(SettlementRecord::new(fields).expect("built to obey the rules"))
+}
+
+/// A settlement's identity in the ledger.
+pub fn identity(record: &SettlementRecord) -> (RequestId, AttemptNo) {
+    (record.request(), record.fields().attempt)
 }
 
 pub fn return_body(b: &mut Bytes<'_>) -> Body {
-    let fields = ReturnFields {
+    let fields = LeaseReturnFields {
         customer: CustomerId::new(b.u64()),
+        router: RouterInstance::new(u16::from(b.u8())),
         token: b.u64().max(1),
         amount: charge(b.amount()),
         last: b.flag(),
         at: UnixMillis::new(b.u64()),
     };
-    Body::Return(ReturnRecord::new(fields).expect("token is not zero"))
+    Body::Return(LeaseReturn::new(fields).expect("token is not zero"))
 }
 
-/// Keyed like the ledger: settlements by request id, returns by (epoch, sequence number).
+/// Keyed like the ledger: settlements by (request id, attempt), so both attempts of a hedge are
+/// kept (P0 §5); returns by (epoch, sequence number).
 #[derive(Default)]
 pub struct MemorySink {
-    pub settles: BTreeMap<RequestId, SettleRecord>,
-    pub returns: BTreeMap<(u64, u64), ReturnRecord>,
+    pub settles: BTreeMap<(RequestId, AttemptNo), SettlementRecord>,
+    pub returns: BTreeMap<(u64, u64), LeaseReturn>,
     pub order: Vec<Seq>,
 }
 
@@ -95,10 +124,10 @@ impl Sink for MemorySink {
     fn apply(&mut self, epoch: u64, record: &SpoolRecord) -> Applied {
         self.order.push(record.seq);
         match record.body {
-            Body::Settle(settle) => match self.settles.get(&settle.request()) {
+            Body::Settle(settle) => match self.settles.get(&identity(&settle)) {
                 Some(stored) => Applied::Duplicate { identical: *stored == settle },
                 None => {
-                    self.settles.insert(settle.request(), settle);
+                    self.settles.insert(identity(&settle), settle);
                     Applied::Fresh
                 }
             },
@@ -273,11 +302,11 @@ fn raw(b: &mut Bytes<'_>) {
         record = SpoolRecord { seq: Seq::new(b.u64().max(1)), body: return_body(b) }.to_bytes();
     }
     for _ in 0..b.below(6) {
-        let at = usize::from(b.u8()) % 232;
+        let at = usize::from(b.u8()) % (RECORD_BYTES - 8);
         record[at] = b.u8();
     }
-    let sum = xxh3_64(&record[..232]);
-    record[232..].copy_from_slice(&sum.to_le_bytes());
+    let sum = xxh3_64(&record[..RECORD_BYTES - 8]);
+    record[RECORD_BYTES - 8..].copy_from_slice(&sum.to_le_bytes());
     match SpoolRecord::from_bytes(&record) {
         Ok(decoded) => assert_eq!(decoded.to_bytes(), record, "one spelling per record"),
         Err(error) => assert_ne!(error, RecordError::Checksum, "the checksum was correct"),

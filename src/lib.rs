@@ -8,7 +8,7 @@
 //!
 //! - [`book`]: [`book::LeaseBook`], the in-memory state for all customers on one router.
 //! - [`sizing`]: when to ask for more, how much, and how much the ledger should grant.
-//! - [`record`]: the settlement record and its fixed 240-byte layout.
+//! - [`record`]: the settlement record and its fixed 256-byte layout, from `sn46-types` (P0 §5).
 //! - [`spool`]: segment files, replay that survives torn tails and corruption, rotation and the
 //!   watermark.
 //! - [`batch`]: the batch writer as a state machine: records in, appends and batches out.
@@ -20,9 +20,10 @@
 
 pub mod batch;
 pub mod book;
-pub mod record;
 pub mod sizing;
 pub mod spool;
+
+pub use sn46_types::record;
 
 use sn46_types::units::{Charge, Units};
 
