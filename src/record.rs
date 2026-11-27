@@ -270,40 +270,6 @@ impl ReturnRecord {
     }
 }
 
-// ------------------------------------------------------------------ codes on the wire
-
-// `sn46-types` gives its closed sets no stable number, so the wire codes live here. A code is
-// never reused: a new variant takes the next number.
-const fn provider_code(provider: Provider) -> u8 {
-    match provider {
-        Provider::DeepInfra => 1,
-        Provider::CheaperInference => 2,
-        Provider::Surplus => 3,
-    }
-}
-
-const fn provider_from(code: u8) -> Option<Provider> {
-    match code {
-        1 => Some(Provider::DeepInfra),
-        2 => Some(Provider::CheaperInference),
-        3 => Some(Provider::Surplus),
-        _ => None,
-    }
-}
-
-const fn model_code(model: Model) -> u8 {
-    match model {
-        Model::DeepSeekV41Flash => 1,
-    }
-}
-
-const fn model_from(code: u8) -> Option<Model> {
-    match code {
-        1 => Some(Model::DeepSeekV41Flash),
-        _ => None,
-    }
-}
-
 /// The outcome as (code, billed tokens, our own count when a second one exists).
 const fn served_parts(served: &Served) -> (u8, Tokens, Option<Tokens>) {
     match *served {
@@ -496,8 +462,8 @@ fn put_settle(put: &mut Put, seq: Seq, f: &SettleFields) {
     put.tokens(ours.unwrap_or(Tokens::ZERO));
     put.bytes(f.slot.hotkey.public_key());
     put.bytes(&f.slot.no.get().to_le_bytes());
-    put.u8(provider_code(f.provider));
-    put.u8(model_code(f.model));
+    put.u8(f.provider.code());
+    put.u8(f.model.code());
     put.bytes(&f.rate_version.get().to_le_bytes());
     debug_assert_eq!(put.at, CHECKSUM_AT, "the fields fill the record exactly");
 }
@@ -519,8 +485,8 @@ fn take_settle(take: &mut Take<'_>, code: u8, flags: u8) -> Result<SettleRecord,
     let served = served_from(code, billed, ours)?;
     let hotkey = Hotkey::from_public_key(take.array());
     let no = SlotNo::new(u16::from_le_bytes(take.array())).ok_or(RecordError::Code)?;
-    let provider = provider_from(take.u8()).ok_or(RecordError::Code)?;
-    let model = model_from(take.u8()).ok_or(RecordError::Code)?;
+    let provider = Provider::from_code(take.u8()).ok_or(RecordError::Code)?;
+    let model = Model::from_code(take.u8()).ok_or(RecordError::Code)?;
     let rate_version = RateVersion::new(u32::from_le_bytes(take.array()));
     debug_assert_eq!(take.at, CHECKSUM_AT, "the fields fill the record exactly");
     let funding = if flags & FLAG_PROMO != 0 { Funding::Promo } else { Funding::Cash };
