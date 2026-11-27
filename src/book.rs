@@ -63,7 +63,8 @@ sn46_types::static_check!(
 pub struct BookConfig {
     /// Holds open at once, over all customers.
     pub holds_max: u32,
-    /// Customers known at once.
+    /// Customers known at once. One customer may have an account in each pot (cash, promo,
+    /// canary), so the book keeps at most three times as many accounts.
     pub customers_max: u32,
     /// Settled request ids remembered, to answer a repeated settlement from memory.
     pub settled_recent_max: u32,
@@ -164,11 +165,33 @@ struct Part {
 
 const NO_PART: Part = Part { token: 0, units: 0 };
 
+/// One customer's pot: cash, promo and canary money never mix (M15), so a router keeps one
+/// account, and its leases, per customer and pot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pot {
+    pub customer: CustomerId,
+    pub funding: Funding,
+}
+
+impl Pot {
+    pub const fn cash(customer: CustomerId) -> Self {
+        Self { customer, funding: Funding::Cash }
+    }
+    /// The pot a lease was cut from.
+    pub const fn of_lease(lease: &Lease) -> Self {
+        Self { customer: lease.customer, funding: lease.funding }
+    }
+    /// The pot a hold draws from.
+    pub const fn of_terms(terms: &HeldTerms) -> Self {
+        Self { customer: terms.caller().customer, funding: terms.funding() }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HoldEntry {
     /// The hold's issue number: a second hold for the same request id has another (G4).
     issue: u64,
-    customer: CustomerId,
+    pot: Pot,
     units: u64,
     /// When it was taken. A hold of nothing has no lease whose expiry could reap it (R6), so
     /// its own age does.
@@ -467,7 +490,9 @@ pub struct LeaseBook {
     config: BookConfig,
     /// This router, named in every record it writes.
     router: RouterInstance,
-    accounts: BTreeMap<CustomerId, Account>,
+    accounts: BTreeMap<Pot, Account>,
+    /// Customers with at least one account: what `customers_max` limits.
+    customers_known: u32,
     holds: BTreeMap<RequestId, HoldEntry>,
     recent: BTreeMap<RequestId, Settled>,
     recent_order: VecDeque<RequestId>,
@@ -478,7 +503,7 @@ pub struct LeaseBook {
     /// The issue number the next hold gets. Starts at 1: 0 means never issued.
     next_issue: u64,
     /// Customers with something for `take_returns`.
-    dirty: BTreeSet<CustomerId>,
+    dirty: BTreeSet<Pot>,
     now_millis: u64,
     counters: Counters,
 }
@@ -493,6 +518,7 @@ impl LeaseBook {
             config,
             router,
             accounts: BTreeMap::new(),
+            customers_known: 0,
             holds: BTreeMap::new(),
             recent: BTreeMap::new(),
             recent_order: VecDeque::new(),
@@ -510,29 +536,52 @@ impl LeaseBook {
         self.now_millis
     }
 
-    fn refresh_dirty(&mut self, customer: CustomerId) {
-        let pending = self.accounts.get(&customer).is_some_and(Account::pending);
+    fn refresh_dirty(&mut self, pot: Pot) {
+        let pending = self.accounts.get(&pot).is_some_and(Account::pending);
         if pending {
-            self.dirty.insert(customer);
+            self.dirty.insert(pot);
         } else {
-            self.dirty.remove(&customer);
+            self.dirty.remove(&pot);
         }
     }
 
-    /// The account, made on first sight while there is room for another customer.
-    fn account_or_new(&mut self, customer: CustomerId) -> Option<&mut Account> {
-        let room = self.accounts.len() < self.config.customers_max as usize;
-        if !room && !self.accounts.contains_key(&customer) {
-            return None;
+    /// Whether the customer has an account in any pot. Cash is the lowest pot, so the first
+    /// account at or after the customer's cash pot is the customer's, if there is one.
+    fn customer_known(&self, customer: CustomerId) -> bool {
+        self.accounts
+            .range(Pot::cash(customer)..)
+            .next()
+            .is_some_and(|(p, _)| p.customer == customer)
+    }
+
+    /// The account, made on first sight while there is room for another customer. Another pot
+    /// of a known customer needs no room: `customers_max` counts customers, not pots (M15).
+    fn account_or_new(&mut self, pot: Pot) -> Option<&mut Account> {
+        if !self.accounts.contains_key(&pot) {
+            if !self.customer_known(pot.customer) {
+                if self.customers_known >= self.config.customers_max {
+                    return None;
+                }
+                self.customers_known = self.customers_known.saturating_add(1);
+            }
+            self.accounts.insert(pot, Account::default());
         }
-        Some(self.accounts.entry(customer).or_default())
+        self.accounts.get_mut(&pot)
+    }
+
+    /// Forget an account; the customer too when it was their last.
+    fn forget(&mut self, pot: Pot) {
+        if self.accounts.remove(&pot).is_some() && !self.customer_known(pot.customer) {
+            debug_assert!(self.customers_known > 0, "a known customer was counted");
+            self.customers_known = self.customers_known.saturating_sub(1);
+        }
     }
 
     /// Only the call the book is waiting on is answered, once: a replay of an earlier answer
     /// finds no pending call however long ago it was, so returned money cannot come back.
     fn take_call(&mut self, lease: &Lease) -> Result<(), GrantRefusal> {
         let next = self.next_call;
-        let account = self.accounts.get_mut(&lease.customer);
+        let account = self.accounts.get_mut(&Pot::of_lease(lease));
         match account {
             Some(account) if account.pending_call == Some(lease.call_id) => {
                 account.pending_call = None;
@@ -550,8 +599,8 @@ impl LeaseBook {
         if matches!(outcome, Granted::Refused { .. }) {
             self.counters.grants_refused = self.counters.grants_refused.saturating_add(1);
         }
-        self.refresh_dirty(lease.customer);
-        self.debug_check_customer(lease.customer);
+        self.refresh_dirty(Pot::of_lease(&lease));
+        self.debug_check_customer(Pot::of_lease(&lease));
         outcome
     }
 
@@ -577,7 +626,7 @@ impl LeaseBook {
         }
         let margin = self.config.expiry_margin_millis;
         let interval = self.config.sizing.ask_interval_millis;
-        let Some(account) = self.accounts.get_mut(&lease.customer) else {
+        let Some(account) = self.accounts.get_mut(&Pot::of_lease(&lease)) else {
             // `take_call` found the account: it has a pending call, so it is never pruned.
             debug_assert!(false, "an awaited call has an account");
             return refuse(GrantRefusal::UnaskedCall, false);
@@ -630,8 +679,8 @@ impl LeaseBook {
     /// ledger has already subtracted from the balance.
     pub fn hold(&mut self, ask: HoldRequest) -> Admission {
         let now = self.tick(ask.now);
-        let customer = ask.caller.customer;
-        self.expire_customer(customer, now);
+        let pot = Pot { customer: ask.caller.customer, funding: ask.funding };
+        self.expire_customer(pot, now);
         if self.holds.contains_key(&ask.request) || self.recent.contains_key(&ask.request) {
             return Admission::Refused(HoldRefusal::DuplicateRequest);
         }
@@ -644,7 +693,7 @@ impl LeaseBook {
             // A hold of nothing needs no lease. It is still a hold: tracked, closed once.
             [NO_PART; ACTIVE_LEASES_MAX]
         } else {
-            let Some(account) = self.account_or_new(customer) else {
+            let Some(account) = self.account_or_new(pot) else {
                 return Admission::Insufficient { available: Charge::ZERO };
             };
             let Some(parts) = account.take(units) else {
@@ -657,11 +706,11 @@ impl LeaseBook {
         };
         let issue = self.next_issue;
         self.next_issue = self.next_issue.saturating_add(1);
-        let entry = HoldEntry { issue, customer, units, opened_millis: now, parts };
+        let entry = HoldEntry { issue, pot, units, opened_millis: now, parts };
         self.holds.insert(ask.request, entry);
         self.counters.holds_issued = self.counters.holds_issued.saturating_add(1);
-        self.refresh_dirty(customer);
-        self.debug_check_customer(customer);
+        self.refresh_dirty(pot);
+        self.debug_check_customer(pot);
         let terms = HeldTerms::new(ask.request, ask.caller, ask.amount, ask.rate, ask.funding);
         Admission::Held(Hold::issue(terms.issued(issue)))
     }
@@ -671,7 +720,7 @@ impl LeaseBook {
     fn take_entry(&mut self, hold: &HeldTerms) -> Option<HoldEntry> {
         let entry = self.holds.get(&hold.request())?;
         let same = entry.issue == hold.issue()
-            && entry.customer == hold.caller().customer
+            && entry.pot == Pot::of_terms(hold)
             && entry.units == units_of(hold.amount());
         if !same {
             return None;
@@ -682,11 +731,11 @@ impl LeaseBook {
     /// Close a request that produced output. Always succeeds (rule R8).
     pub fn settle(&mut self, settlement: Settlement, now: UnixMillis) -> SettleOutcome {
         let now = self.tick(now);
-        let customer = settlement.terms().caller().customer;
+        let pot = Pot::of_terms(settlement.terms());
         let computed = settlement.compute();
         let charged = units_of(computed.charged);
         let (parts, path) = if let Some(entry) = self.take_entry(settlement.terms()) {
-            let parts = match self.accounts.get_mut(&customer) {
+            let parts = match self.accounts.get_mut(&pot) {
                 Some(account) => account.close(&entry, charged),
                 None => {
                     debug_assert_eq!(entry.units, 0, "only a hold of nothing has no account");
@@ -700,26 +749,21 @@ impl LeaseBook {
             let settled = Settled { fresh: false, ..*stored };
             return SettleOutcome { settled, record: None, path: SettlePath::Repeat };
         } else {
-            self.settle_orphan(customer, charged)
+            self.settle_orphan(pot, charged)
         };
         self.remember(settlement.request(), computed);
-        self.refresh_dirty(customer);
-        self.debug_check_customer(customer);
+        self.refresh_dirty(pot);
+        self.debug_check_customer(pot);
         let record = settle_record(&settlement, computed, parts, self.router, now);
         debug_assert!(record.is_some(), "a computed settlement is always a valid record");
         SettleOutcome { settled: computed, record, path }
     }
 
     /// R8: charge an active lease when one covers it, else leave it to the ledger.
-    fn settle_orphan(
-        &mut self,
-        customer: CustomerId,
-        charged: u64,
-    ) -> ([LeasePart; PARTS_MAX], SettlePath) {
-        let taken = match self.accounts.get_mut(&customer) {
+    fn settle_orphan(&mut self, pot: Pot, charged: u64) -> ([LeasePart; PARTS_MAX], SettlePath) {
+        let taken = match self.accounts.get_mut(&pot) {
             Some(account) if charged > 0 => account.take(charged).map(|parts| {
-                let entry =
-                    HoldEntry { issue: 0, customer, units: charged, opened_millis: 0, parts };
+                let entry = HoldEntry { issue: 0, pot, units: charged, opened_millis: 0, parts };
                 account.close(&entry, charged)
             }),
             _ => None,
@@ -760,31 +804,31 @@ impl LeaseBook {
             self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
             return Released::Unknown;
         };
-        let customer = entry.customer;
-        if let Some(account) = self.accounts.get_mut(&customer) {
+        let pot = entry.pot;
+        if let Some(account) = self.accounts.get_mut(&pot) {
             let parts = account.close(&entry, 0);
             debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "abandoning charges nothing");
         }
         self.counters.holds_released = self.counters.holds_released.saturating_add(1);
-        self.refresh_dirty(customer);
-        self.debug_check_customer(customer);
+        self.refresh_dirty(pot);
+        self.debug_check_customer(pot);
         Released::Freed
     }
 
     /// Close a request that produced no output: all of its hold is free again.
     pub fn release(&mut self, hold: Hold) -> Released {
-        let customer = hold.caller().customer;
+        let pot = Pot::of_terms(hold.terms());
         let Some(entry) = self.take_entry(hold.terms()) else {
             self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
             return Released::Unknown;
         };
-        if let Some(account) = self.accounts.get_mut(&customer) {
+        if let Some(account) = self.accounts.get_mut(&pot) {
             let parts = account.close(&entry, 0);
             debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "a release charges nothing");
         }
         self.counters.holds_released = self.counters.holds_released.saturating_add(1);
-        self.refresh_dirty(customer);
-        self.debug_check_customer(customer);
+        self.refresh_dirty(pot);
+        self.debug_check_customer(pot);
         Released::Freed
     }
 
@@ -793,11 +837,11 @@ impl LeaseBook {
     ///
     /// The caller keeps ONE lease request in flight per customer and applies grants in the
     /// order the ledger issued them (rule R4 treats an out-of-order token as a duplicate).
-    pub fn want_more(&mut self, customer: CustomerId, now: UnixMillis) -> Option<LeaseAsk> {
+    pub fn want_more(&mut self, pot: Pot, now: UnixMillis) -> Option<LeaseAsk> {
         let shown = now.get();
         let now = self.tick(now);
         let sizing = self.config.sizing;
-        let account = self.accounts.get_mut(&customer)?;
+        let account = self.accounts.get_mut(&pot)?;
         if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
             return None;
         }
@@ -828,14 +872,14 @@ impl LeaseBook {
         Some(LeaseAsk { amount: charge_of(want), call_id })
     }
 
-    /// Opens a lease call for `customer` outside the sizing rule (start-up, tests): the id a
-    /// grant must carry to be taken. The pending call when there is one; `None` when the book
-    /// has no room for another customer. Stamped with `now`, not the last time the book saw, so
-    /// a call opened after a quiet spell is not retired at once.
-    pub fn ask(&mut self, customer: CustomerId, now: UnixMillis) -> Option<u64> {
+    /// Opens a lease call for `pot` outside the sizing rule (start-up, tests): the id a grant
+    /// must carry to be taken. The pending call when there is one; `None` when the book has no
+    /// room for another account. Stamped with `now`, not the last time the book saw, so a call
+    /// opened after a quiet spell is not retired at once.
+    pub fn ask(&mut self, pot: Pot, now: UnixMillis) -> Option<u64> {
         let now = self.tick(now);
         let next = self.next_call;
-        let account = self.account_or_new(customer)?;
+        let account = self.account_or_new(pot)?;
         if let Some(call_id) = account.pending_call {
             return Some(call_id);
         }
@@ -847,8 +891,8 @@ impl LeaseBook {
 
     /// Stop using this customer's leases: what is not held goes back (collect it with
     /// `take_returns`), holds in flight drain (rule R5). Returns the unused amount.
-    pub fn give_back(&mut self, customer: CustomerId) -> Charge {
-        let Some(account) = self.accounts.get_mut(&customer) else {
+    pub fn give_back(&mut self, pot: Pot) -> Charge {
+        let Some(account) = self.accounts.get_mut(&pot) else {
             return Charge::ZERO;
         };
         let unused = u64::try_from(account.available()).unwrap_or(u64::MAX);
@@ -856,15 +900,15 @@ impl LeaseBook {
             lease.retire();
         }
         debug_assert_eq!(account.available(), 0, "nothing is admitted after a give-back");
-        self.refresh_dirty(customer);
-        self.debug_check_customer(customer);
+        self.refresh_dirty(pot);
+        self.debug_check_customer(pot);
         charge_of(unused)
     }
 
     /// R5 for one customer: leases past their time stop admitting.
-    fn expire_customer(&mut self, customer: CustomerId, now: u64) -> u32 {
+    fn expire_customer(&mut self, pot: Pot, now: u64) -> u32 {
         let margin = self.config.expiry_margin_millis;
-        let Some(account) = self.accounts.get_mut(&customer) else {
+        let Some(account) = self.accounts.get_mut(&pot) else {
             return 0;
         };
         let mut expired = 0u32;
@@ -875,7 +919,7 @@ impl LeaseBook {
             }
         }
         if expired > 0 {
-            self.refresh_dirty(customer);
+            self.refresh_dirty(pot);
         }
         expired
     }
@@ -886,12 +930,12 @@ impl LeaseBook {
         let now = self.tick(now);
         let mut done = Expired::default();
         let sizing = self.config.sizing;
-        let customers: Vec<CustomerId> = self.accounts.keys().copied().collect();
-        let mut overdue: Vec<(CustomerId, u64)> = Vec::new();
-        for customer in customers {
+        let pots: Vec<Pot> = self.accounts.keys().copied().collect();
+        let mut overdue: Vec<(Pot, u64)> = Vec::new();
+        for pot in pots {
             done.leases_expired =
-                done.leases_expired.saturating_add(self.expire_customer(customer, now));
-            let Some(account) = self.accounts.get_mut(&customer) else { continue };
+                done.leases_expired.saturating_add(self.expire_customer(pot, now));
+            let Some(account) = self.accounts.get_mut(&pot) else { continue };
             // A call that was never answered is retired. A grant that turns up later for it is
             // refused like a repeat and takes nothing: the ledger's lease for it stays with this
             // router and comes back once its spool is replayed (sweeper), so money is stranded
@@ -912,7 +956,7 @@ impl LeaseBook {
             for lease in account.leases.iter().filter(|l| l.held > 0) {
                 let deadline = lease.expires_at_millis.saturating_add(drain);
                 if lease.phase == Phase::Draining && now >= deadline {
-                    overdue.push((customer, lease.lease.token));
+                    overdue.push((pot, lease.lease.token));
                 }
             }
             let forgettable = account.leases.is_empty()
@@ -920,10 +964,10 @@ impl LeaseBook {
                 && account.demand.idle(&sizing, now)
                 && now > account.expires_high.saturating_add(self.config.expiry_margin_millis);
             if forgettable {
-                self.accounts.remove(&customer);
+                self.forget(pot);
                 done.accounts_pruned = done.accounts_pruned.saturating_add(1);
             }
-            self.refresh_dirty(customer);
+            self.refresh_dirty(pot);
         }
         done.holds_reaped = self.reap(&overdue, now);
         done
@@ -931,24 +975,24 @@ impl LeaseBook {
 
     /// R6: close, as released, every hold with a share in an overdue lease, and every hold of
     /// nothing older than the drain time.
-    fn reap(&mut self, overdue: &[(CustomerId, u64)], now: u64) -> u32 {
+    fn reap(&mut self, overdue: &[(Pot, u64)], now: u64) -> u32 {
         let drain = self.config.drain_millis_max;
         let doomed_entry = |entry: &HoldEntry| {
             if entry.units == 0 {
                 return now >= entry.opened_millis.saturating_add(drain);
             }
-            entry.parts.iter().any(|p| p.token != 0 && overdue.contains(&(entry.customer, p.token)))
+            entry.parts.iter().any(|p| p.token != 0 && overdue.contains(&(entry.pot, p.token)))
         };
         let doomed: Vec<RequestId> =
             self.holds.iter().filter(|(_, e)| doomed_entry(e)).map(|(r, _)| *r).collect();
         let mut reaped = 0u32;
         for request in doomed {
             let Some(entry) = self.holds.remove(&request) else { continue };
-            if let Some(account) = self.accounts.get_mut(&entry.customer) {
+            if let Some(account) = self.accounts.get_mut(&entry.pot) {
                 let _charged_nothing = account.close(&entry, 0);
             }
             reaped = reaped.saturating_add(1);
-            self.refresh_dirty(entry.customer);
+            self.refresh_dirty(entry.pot);
         }
         self.counters.holds_reaped = self.counters.holds_reaped.saturating_add(u64::from(reaped));
         reaped
@@ -960,10 +1004,10 @@ impl LeaseBook {
         let at = UnixMillis::new(self.now_millis);
         let mut taken = 0u32;
         while taken < max {
-            let Some(&customer) = self.dirty.first() else { break };
-            let Some(account) = self.accounts.get_mut(&customer) else {
-                debug_assert!(false, "a dirty customer has an account");
-                self.dirty.remove(&customer);
+            let Some(&pot) = self.dirty.first() else { break };
+            let Some(account) = self.accounts.get_mut(&pot) else {
+                debug_assert!(false, "a dirty pot has an account");
+                self.dirty.remove(&pot);
                 continue;
             };
             let mut index = 0usize;
@@ -974,7 +1018,7 @@ impl LeaseBook {
                     continue;
                 }
                 let fields = LeaseReturnFields {
-                    customer,
+                    customer: pot.customer,
                     router: self.router,
                     token: lease.lease.token,
                     amount: charge_of(lease.returning),
@@ -997,7 +1041,7 @@ impl LeaseBook {
                 }
                 taken = taken.saturating_add(1);
             }
-            self.refresh_dirty(customer);
+            self.refresh_dirty(pot);
             if taken >= max {
                 break;
             }
@@ -1056,7 +1100,12 @@ impl LeaseBook {
     pub fn holds_open(&self) -> u32 {
         u32::try_from(self.holds.len()).unwrap_or(u32::MAX)
     }
-    pub fn customers(&self) -> u32 {
+    /// Customers with an account, in any pot.
+    pub const fn customers(&self) -> u32 {
+        self.customers_known
+    }
+    /// Accounts: one per customer and pot.
+    pub fn accounts(&self) -> u32 {
         u32::try_from(self.accounts.len()).unwrap_or(u32::MAX)
     }
     /// True when `take_returns` has something to hand out.
@@ -1064,12 +1113,12 @@ impl LeaseBook {
         !self.dirty.is_empty()
     }
     /// What the customer can still be admitted against on this router.
-    pub fn available(&self, customer: CustomerId) -> u128 {
-        self.accounts.get(&customer).map_or(0, Account::available)
+    pub fn available(&self, pot: Pot) -> u128 {
+        self.accounts.get(&pot).map_or(0, Account::available)
     }
     /// The customer's leases, oldest first.
-    pub fn leases(&self, customer: CustomerId) -> Vec<LeaseView> {
-        let Some(account) = self.accounts.get(&customer) else {
+    pub fn leases(&self, pot: Pot) -> Vec<LeaseView> {
+        let Some(account) = self.accounts.get(&pot) else {
             return Vec::new();
         };
         account
@@ -1088,8 +1137,8 @@ impl LeaseBook {
     }
 
     /// The cheap check, run after every operation on a customer.
-    fn debug_check_customer(&self, customer: CustomerId) {
-        let Some(account) = self.accounts.get(&customer) else {
+    fn debug_check_customer(&self, pot: Pot) {
+        let Some(account) = self.accounts.get(&pot) else {
             return;
         };
         debug_assert!(account.leases.len() <= LEASES_PER_CUSTOMER_MAX);
@@ -1097,19 +1146,28 @@ impl LeaseBook {
         let mut previous = 0u64;
         for lease in &account.leases {
             lease.debug_check();
-            debug_assert_eq!(lease.lease.customer, customer);
+            debug_assert_eq!(Pot::of_lease(&lease.lease), pot);
             debug_assert!(lease.lease.token > previous, "R4: leases are kept by rising token");
             debug_assert!(lease.lease.token <= account.token_high);
             previous = lease.lease.token;
         }
-        debug_assert_eq!(self.dirty.contains(&customer), account.pending());
+        debug_assert_eq!(self.dirty.contains(&pot), account.pending());
     }
 
     /// Every invariant of the book, checked in full. Linear in customers and open holds: for
     /// tests and fuzzers, not for the request path.
     pub fn debug_check(&self) {
         debug_assert!(self.holds.len() <= self.config.holds_max as usize);
-        debug_assert!(self.accounts.len() <= self.config.customers_max as usize);
+        debug_assert!(self.customers_known <= self.config.customers_max);
+        let mut customers = 0u32;
+        let mut last = None;
+        for pot in self.accounts.keys() {
+            if last != Some(pot.customer) {
+                customers = customers.saturating_add(1);
+                last = Some(pot.customer);
+            }
+        }
+        debug_assert_eq!(customers, self.customers_known, "customers are counted, not pots");
         debug_assert!(self.recent.len() <= self.config.settled_recent_max as usize);
         debug_assert_eq!(self.recent.len(), self.recent_order.len());
         let c = &self.counters;
@@ -1121,27 +1179,27 @@ impl LeaseBook {
             "R3: every hold issued is open or was closed exactly once"
         );
         self.debug_check_holds();
-        for customer in &self.dirty {
-            debug_assert!(self.accounts.contains_key(customer));
+        for pot in &self.dirty {
+            debug_assert!(self.accounts.contains_key(pot));
         }
     }
 
     /// The open holds and the leases agree on what is held.
     fn debug_check_holds(&self) {
-        let mut held: BTreeMap<(CustomerId, u64), u128> = BTreeMap::new();
+        let mut held: BTreeMap<(Pot, u64), u128> = BTreeMap::new();
         for entry in self.holds.values() {
             let sum: u128 = entry.parts.iter().map(|p| u128::from(p.units)).sum();
             debug_assert_eq!(sum, u128::from(entry.units), "R2: the parts are the hold");
             for part in entry.parts.iter().filter(|p| p.token != 0) {
                 debug_assert!(part.units > 0, "a part with a token carries money");
-                let total = held.entry((entry.customer, part.token)).or_default();
+                let total = held.entry((entry.pot, part.token)).or_default();
                 *total = total.saturating_add(u128::from(part.units));
             }
         }
-        for (&customer, account) in &self.accounts {
-            self.debug_check_customer(customer);
+        for (&pot, account) in &self.accounts {
+            self.debug_check_customer(pot);
             for lease in &account.leases {
-                let open = held.remove(&(customer, lease.lease.token)).unwrap_or(0);
+                let open = held.remove(&(pot, lease.lease.token)).unwrap_or(0);
                 debug_assert_eq!(u128::from(lease.held), open, "held is the sum of open holds");
             }
         }

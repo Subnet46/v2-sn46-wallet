@@ -17,7 +17,7 @@ use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
 use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
-    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Released, SettleOutcome, SettlePath,
+    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Pot, Released, SettleOutcome, SettlePath,
 };
 use sn46_wallet::record::{
     Body, LeaseReturn, LeaseReturnFields, RECORD_BYTES, RecordError, Seq, SpoolRecord,
@@ -72,7 +72,7 @@ fn lease(customer: u64, token: u64, amount: u64, lifetime: u32) -> Lease {
 /// Grants `lease` as the answer to the call the book awaits for its customer (opening one if
 /// none is open): how a router's lease client delivers a grant.
 fn grant(book: &mut LeaseBook, mut lease: Lease, now: UnixMillis) -> Granted {
-    if let Some(call_id) = book.ask(lease.customer, UnixMillis::new(0)) {
+    if let Some(call_id) = book.ask(Pot::of_lease(&lease), UnixMillis::new(0)) {
         lease.call_id = call_id;
     }
     book.grant(lease, now)
@@ -135,7 +135,7 @@ fn returns(book: &mut LeaseBook) -> Vec<(u64, u64, u64, bool)> {
 }
 
 fn available(book: &LeaseBook, customer: u64) -> u128 {
-    book.available(CustomerId::new(customer))
+    book.available(Pot::cash(CustomerId::new(customer)))
 }
 
 // ------------------------------------------------------------------ holds
@@ -169,12 +169,16 @@ fn hold_larger_than_whole_lease_is_insufficient_and_asks_for_itself() {
     let refused = book.hold(ask(1, 1, 101, 0));
     assert!(matches!(refused, Admission::Insufficient { available } if available == charge(100)));
     assert_eq!(available(&book, 1), 100, "a refused hold takes nothing");
-    let want = book.want_more(CustomerId::new(1), ms(0)).expect("the refused hold is demand");
+    let want =
+        book.want_more(Pot::cash(CustomerId::new(1)), ms(0)).expect("the refused hold is demand");
     assert!(want.amount.units().get() >= 1, "at least the missing unit: {want:?}");
     // a hold above the sizing ceiling still gets a lease of its own size
     let mut big = LeaseBook::new(config(), RouterInstance::new(1), 1);
     assert!(matches!(big.hold(ask(1, 2, 1_000_000, 0)), Admission::Insufficient { .. }));
-    assert!(big.want_more(CustomerId::new(2), ms(0)).unwrap().amount.units().get() >= 1_000_000);
+    assert!(
+        big.want_more(Pot::cash(CustomerId::new(2)), ms(0)).unwrap().amount.units().get()
+            >= 1_000_000
+    );
 }
 
 #[test]
@@ -196,7 +200,7 @@ fn hold_spans_two_leases_when_neither_covers_it() {
     let _ = grant(&mut book, lease(1, 1, 6, 60_000), ms(0));
     let _ = grant(&mut book, lease(1, 2, 4, 60_000), ms(0));
     let hold = held(&mut book, 1, 1, 10, 0);
-    let views = book.leases(CustomerId::new(1));
+    let views = book.leases(Pot::cash(CustomerId::new(1)));
     assert_eq!((views[0].held, views[1].held), (6, 4));
     // the older lease is spent and steps aside for the newer one
     assert_eq!((views[0].phase, views[1].phase), (Phase::Draining, Phase::Active));
@@ -216,7 +220,7 @@ fn shortfall_charges_the_hold_and_records_the_rest() {
     let out = settle(&mut book, hold, 30, 1);
     assert_eq!(money(&out), (10, 20, vec![(1, 10)]));
     // the lease lost exactly the hold, never the price
-    let view = book.leases(CustomerId::new(1))[0];
+    let view = book.leases(Pot::cash(CustomerId::new(1)))[0];
     assert_eq!((view.available, view.held, view.charged), (90, 0, 10));
 }
 
@@ -341,10 +345,29 @@ fn holds_max_and_customers_max_refuse_without_losing_money() {
     let _b = held(&mut book, 2, 1, 1, 0);
     assert!(matches!(book.hold(ask(3, 1, 1, 0)), Admission::Refused(HoldRefusal::TooManyHolds)));
     // a second customer does not fit: the book opens no call for it, so no lease can come
-    assert_eq!(book.ask(CustomerId::new(2), UnixMillis::new(0)), None);
+    assert_eq!(book.ask(Pot::cash(CustomerId::new(2)), UnixMillis::new(0)), None);
     let unasked = grant(&mut book, lease(2, 1, 50, 60_000), ms(0));
     assert_eq!(unasked, Granted::Refused { reason: GrantRefusal::UnaskedCall, give_back: None });
     assert_eq!(available(&book, 2), 0);
+}
+
+#[test]
+fn customers_max_counts_customers_not_pots() {
+    // One customer with cash, promo and canary money is one customer (M15).
+    let mut book =
+        LeaseBook::new(BookConfig { customers_max: 2, ..config() }, RouterInstance::new(1), 1);
+    let pot = |customer, funding| Pot { customer: CustomerId::new(customer), funding };
+    for funding in [Funding::Cash, Funding::Promo, Funding::Canary] {
+        assert!(book.ask(pot(1, funding), ms(0)).is_some(), "customer 1's {funding:?} pot");
+    }
+    assert!(book.ask(pot(2, Funding::Promo), ms(0)).is_some(), "a second customer fits");
+    assert_eq!(book.ask(pot(3, Funding::Cash), ms(0)), None, "a third does not");
+    assert_eq!((book.customers(), book.accounts()), (2, 4));
+    // Forgetting all of a customer's pots makes room again: retire the calls, prune.
+    let done = book.expire(ms(1_000_000));
+    assert_eq!(done.accounts_pruned, 4);
+    assert_eq!(book.customers(), 0);
+    assert!(book.ask(pot(3, Funding::Cash), ms(1_000_000)).is_some());
 }
 
 // ------------------------------------------------------------------ grants and tokens
@@ -381,7 +404,7 @@ fn grant_with_token_zero_is_refused() {
 fn grant_of_nothing_is_remembered_but_holds_nothing() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     assert_eq!(grant(&mut book, lease(1, 3, 0, 60_000), ms(0)), Granted::Empty);
-    assert!(book.leases(CustomerId::new(1)).is_empty());
+    assert!(book.leases(Pot::cash(CustomerId::new(1))).is_empty());
     let stale = grant(&mut book, lease(1, 3, 10, 60_000), ms(0));
     assert_eq!(stale, Granted::Refused { reason: GrantRefusal::StaleToken, give_back: None });
 }
@@ -420,9 +443,9 @@ fn exhausted_lease_retires_behind_a_newer_one() {
     let _ = grant(&mut book, lease(1, 1, 10, 60_000), ms(0));
     let hold = held(&mut book, 1, 1, 10, 0);
     // alone, an empty lease stays active: its own settlements refill it
-    assert_eq!(book.leases(CustomerId::new(1))[0].phase, Phase::Active);
+    assert_eq!(book.leases(Pot::cash(CustomerId::new(1)))[0].phase, Phase::Active);
     let _ = grant(&mut book, lease(1, 2, 10, 60_000), ms(0));
-    assert_eq!(book.leases(CustomerId::new(1))[0].phase, Phase::Draining);
+    assert_eq!(book.leases(Pot::cash(CustomerId::new(1)))[0].phase, Phase::Draining);
     let _ = settle(&mut book, hold, 3, 1);
     assert_eq!(returns(&mut book), vec![(1, 1, 7, true)]);
     assert_eq!(available(&book, 1), 10);
@@ -436,7 +459,10 @@ fn too_many_draining_leases_refuse_the_next_grant() {
         assert_eq!(grant(&mut book, lease(1, token, 1, 60_000), ms(0)), Granted::Accepted);
         open.push(held(&mut book, u128::from(token), 1, 1, 0));
     }
-    assert!(book.want_more(CustomerId::new(1), ms(0)).is_none(), "asking would be refused");
+    assert!(
+        book.want_more(Pot::cash(CustomerId::new(1)), ms(0)).is_none(),
+        "asking would be refused"
+    );
     let got = grant(&mut book, lease(1, 99, 5, 60_000), ms(0));
     assert!(matches!(
         got,
@@ -465,7 +491,7 @@ fn settle_after_the_lease_expired_charges_that_lease_and_returns_the_rest() {
     assert_eq!(out.path, SettlePath::Tracked);
     // 60 + 31 returned + 9 charged == 100, and only now is the lease closed
     assert_eq!(returns(&mut book), vec![(1, 1, 31, true)]);
-    assert!(book.leases(CustomerId::new(1)).is_empty());
+    assert!(book.leases(Pot::cash(CustomerId::new(1))).is_empty());
 }
 
 #[test]
@@ -473,8 +499,12 @@ fn settle_after_give_back_charges_the_returned_lease() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let _ = grant(&mut book, lease(1, 1, 100, 60_000), ms(0));
     let hold = held(&mut book, 1, 1, 40, 0);
-    assert_eq!(book.give_back(CustomerId::new(1)), charge(60));
-    assert_eq!(book.give_back(CustomerId::new(1)), charge(0), "giving back twice gives nothing");
+    assert_eq!(book.give_back(Pot::cash(CustomerId::new(1))), charge(60));
+    assert_eq!(
+        book.give_back(Pot::cash(CustomerId::new(1))),
+        charge(0),
+        "giving back twice gives nothing"
+    );
     assert_eq!(returns(&mut book), vec![(1, 1, 60, false)]);
     let out = settle(&mut book, hold, 9, 5);
     assert_eq!(money(&out), (9, 0, vec![(1, 9)]));
@@ -534,7 +564,7 @@ fn give_back_racing_a_hold_in_every_order() {
                     }
                 }
                 b'G' => {
-                    let _ = book.give_back(CustomerId::new(1));
+                    let _ = book.give_back(Pot::cash(CustomerId::new(1)));
                     gave = true;
                 }
                 _ => {
@@ -548,7 +578,7 @@ fn give_back_racing_a_hold_in_every_order() {
         for hold in [first, second].into_iter().flatten() {
             assert_eq!(book.release(hold), Released::Freed);
         }
-        let _ = book.give_back(CustomerId::new(1));
+        let _ = book.give_back(Pot::cash(CustomerId::new(1)));
         let back = returns(&mut book);
         let returned: u64 = back.iter().map(|r| r.2).sum();
         assert_eq!(returned + charged, 100, "{order:?}: every unit is charged or returned");
@@ -587,7 +617,7 @@ fn u64_max_amounts_do_not_overflow() {
     let out = book.settle(a.settle(facts(slot(), Provider::DeepInfra), huge), ms(1));
     assert_eq!(money(&out), (u64::MAX, 0, vec![(1, u64::MAX)]));
     assert_eq!(book.release(b), Released::Freed);
-    assert_eq!(book.give_back(CustomerId::new(1)), charge(u64::MAX));
+    assert_eq!(book.give_back(Pot::cash(CustomerId::new(1))), charge(u64::MAX));
     assert_eq!(returns(&mut book), vec![(1, 1, 0, true), (1, 2, u64::MAX, true)]);
     book.debug_check();
 }
@@ -595,10 +625,10 @@ fn u64_max_amounts_do_not_overflow() {
 #[test]
 fn a_repeated_call_is_refused_even_after_the_account_is_forgotten() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
-    let call = book.ask(CustomerId::new(1), UnixMillis::new(0)).unwrap();
+    let call = book.ask(Pot::cash(CustomerId::new(1)), UnixMillis::new(0)).unwrap();
     let first = Lease { call_id: call, ..lease(1, 1, 100, 10_000) };
     assert_eq!(book.grant(first, ms(0)), Granted::Accepted);
-    let _ = book.give_back(CustomerId::new(1));
+    let _ = book.give_back(Pot::cash(CustomerId::new(1)));
     assert_eq!(returns(&mut book), vec![(1, 1, 100, true)]);
     // idle and empty, but the lease's lifetime has not passed: the account is kept
     assert_eq!(book.expire(ms(10_000)).accounts_pruned, 0);
@@ -621,7 +651,7 @@ fn a_repeated_call_is_refused_even_after_the_account_is_forgotten() {
 #[test]
 fn a_repeated_call_takes_nothing_and_returns_nothing() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
-    let call = book.ask(CustomerId::new(1), UnixMillis::new(0)).unwrap();
+    let call = book.ask(Pot::cash(CustomerId::new(1)), UnixMillis::new(0)).unwrap();
     let grant = Lease { call_id: call, ..lease(1, 1, 100, 60_000) };
     assert_eq!(book.grant(grant, ms(0)), Granted::Accepted);
     let again = Lease { token: 2, amount: charge(500), ..grant };
@@ -643,9 +673,9 @@ fn a_call_waits_for_its_answer_and_is_asked_again_under_the_same_id() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
     let customer = CustomerId::new(1);
     assert!(matches!(book.hold(ask(1, 1, 50, 0)), Admission::Insufficient { .. }));
-    let first = book.want_more(customer, ms(0)).unwrap();
+    let first = book.want_more(Pot::cash(customer), ms(0)).unwrap();
     assert_eq!(first.call_id, 7, "ids start where the router said");
-    let retry = book.want_more(customer, ms(10)).unwrap();
+    let retry = book.want_more(Pot::cash(customer), ms(10)).unwrap();
     assert_eq!(retry, first, "unanswered: the same call again");
     let granted = Lease { call_id: first.call_id, ..lease(1, 1, 50, 60_000) };
     assert_eq!(book.grant(granted, ms(10)), Granted::Accepted);
@@ -655,25 +685,25 @@ fn a_call_waits_for_its_answer_and_is_asked_again_under_the_same_id() {
 fn want_more_waits_after_a_short_grant_and_longer_after_an_empty_one() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let customer = CustomerId::new(1);
-    assert!(book.want_more(customer, ms(0)).is_none(), "no demand, no ask");
+    assert!(book.want_more(Pot::cash(customer), ms(0)).is_none(), "no demand, no ask");
     assert!(matches!(book.hold(ask(1, 1, 50, 0)), Admission::Insufficient { .. }));
-    let want = book.want_more(customer, ms(0)).unwrap().amount.units().get();
+    let want = book.want_more(Pot::cash(customer), ms(0)).unwrap().amount.units().get();
     assert!(want >= 50);
     // a full grant: ask again as soon as there is need
     assert_eq!(grant(&mut book, lease(1, 1, want, 60_000), ms(0)), Granted::Accepted);
     assert!(matches!(book.hold(ask(2, 1, want + 1, 1)), Admission::Insufficient { .. }));
-    let more = book.want_more(customer, ms(1)).unwrap().amount.units().get();
+    let more = book.want_more(Pot::cash(customer), ms(1)).unwrap().amount.units().get();
     // a short grant: the balance is running out, wait 250 ms
     assert_eq!(grant(&mut book, lease(1, 2, more - 1, 60_000), ms(1)), Granted::Accepted);
     assert!(matches!(book.hold(ask(3, 1, 1_000_000, 2)), Admission::Insufficient { .. }));
-    assert!(book.want_more(customer, ms(250)).is_none());
-    let again = book.want_more(customer, ms(251)).unwrap();
+    assert!(book.want_more(Pot::cash(customer), ms(250)).is_none());
+    let again = book.want_more(Pot::cash(customer), ms(251)).unwrap();
     // an empty grant: wait four times as long
     assert_eq!(grant(&mut book, lease(1, 3, 0, 60_000), ms(251)), Granted::Empty);
     assert!(again.amount.units().get() > 0);
     assert!(matches!(book.hold(ask(4, 1, 1_000_000, 252)), Admission::Insufficient { .. }));
-    assert!(book.want_more(customer, ms(1_250)).is_none());
-    assert!(book.want_more(customer, ms(1_251)).is_some());
+    assert!(book.want_more(Pot::cash(customer), ms(1_250)).is_none());
+    assert!(book.want_more(Pot::cash(customer), ms(1_251)).is_some());
 }
 
 #[test]
@@ -684,7 +714,10 @@ fn idle_customer_gives_its_lease_back() {
     assert_eq!(book.expire(ms(4_999)).customers_idled, 0);
     assert_eq!(book.expire(ms(5_000)).customers_idled, 1);
     assert_eq!(returns(&mut book), vec![(1, 1, 90, false)]);
-    assert!(book.want_more(CustomerId::new(1), ms(5_000)).is_none(), "idle wants nothing");
+    assert!(
+        book.want_more(Pot::cash(CustomerId::new(1)), ms(5_000)).is_none(),
+        "idle wants nothing"
+    );
     // the stream that is still running is unaffected
     let out = settle(&mut book, hold, 9, 5_001);
     assert_eq!(money(&out), (9, 0, vec![(1, 9)]));
@@ -696,7 +729,7 @@ fn take_returns_respects_its_limit_and_loses_nothing() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     for customer in 1..=3 {
         let _ = grant(&mut book, lease(customer, 1, 10, 60_000), ms(0));
-        let _ = book.give_back(CustomerId::new(customer));
+        let _ = book.give_back(Pot::cash(CustomerId::new(customer)));
     }
     let mut out = Vec::new();
     assert_eq!(book.take_returns(0, &mut out), 0);
@@ -995,7 +1028,7 @@ fn a_call_opened_after_a_quiet_spell_lives_its_whole_timeout() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     assert_eq!(book.expire(ms(0)), Default::default());
     // Nothing happens for longer than the call timeout; then a call is opened.
-    let call = book.ask(CustomerId::new(1), ms(100_000)).unwrap();
+    let call = book.ask(Pot::cash(CustomerId::new(1)), ms(100_000)).unwrap();
     assert_eq!(book.expire(ms(100_001)).calls_retired, 0, "stamped now, not at the last tick");
     let granted = book.grant(Lease { call_id: call, ..lease(1, 1, 100, 60_000) }, ms(100_002));
     assert_eq!(granted, Granted::Accepted);
@@ -1202,15 +1235,15 @@ fn clock_going_backwards_does_not_stop_the_router_asking() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let customer = CustomerId::new(1);
     assert!(matches!(book.hold(ask(1, 1, 50, 1_000_000)), Admission::Insufficient { .. }));
-    let want = book.want_more(customer, ms(1_000_000)).unwrap().amount.units().get();
+    let want = book.want_more(Pot::cash(customer), ms(1_000_000)).unwrap().amount.units().get();
     // a short grant starts the 250 ms wait, on a clock that then steps back by 1,000 s
     assert_eq!(
         grant(&mut book, lease(1, 1, want - 1, 1_000_000), ms(1_000_000)),
         Granted::Accepted
     );
     assert!(matches!(book.hold(ask(2, 1, 1_000_000, 1_000_001)), Admission::Insufficient { .. }));
-    assert!(book.want_more(customer, ms(1_000_100)).is_none(), "inside the wait");
-    assert!(book.want_more(customer, ms(5)).is_some(), "the wait does not last 1,000 s");
+    assert!(book.want_more(Pot::cash(customer), ms(1_000_100)).is_none(), "inside the wait");
+    assert!(book.want_more(Pot::cash(customer), ms(5)).is_some(), "the wait does not last 1,000 s");
     // and the lease taken at the high time is still good: time stood still, it did not run back
     assert_eq!(available(&book, 1), u128::from(want - 1));
 }
@@ -1300,7 +1333,7 @@ fn replay_artifact() {
 fn an_unanswered_call_is_retired_and_its_late_grant_takes_nothing() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let customer = CustomerId::new(1);
-    let call = book.ask(customer, UnixMillis::new(0)).unwrap();
+    let call = book.ask(Pot::cash(customer), UnixMillis::new(0)).unwrap();
     // Not answered: the account cannot be forgotten while the call is open.
     assert_eq!(book.expire(ms(59_999)).calls_retired, 0);
     let done = book.expire(ms(1_000_000));
@@ -1331,5 +1364,28 @@ fn an_abandoned_hold_call_frees_the_money_and_its_late_hold_cannot_free_the_next
     assert_eq!(book.holds_open(), 1);
     assert_eq!(book.release(again), Released::Freed);
     assert_eq!(available(&book, 1), 100);
+    book.debug_check();
+}
+
+#[test]
+fn cash_and_promo_never_mix() {
+    // A promo hold cannot spend a cash lease, and settles only against its own pot (M15).
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let _ = grant(&mut book, lease(1, 1, 100, 60_000), ms(0));
+    let promo_ask = HoldRequest { funding: Funding::Promo, ..ask(1, 1, 10, 0) };
+    assert!(matches!(book.hold(promo_ask), Admission::Insufficient { .. }), "no promo lease yet");
+    let promo_lease = Lease { funding: Funding::Promo, ..lease(1, 5, 50, 60_000) };
+    assert_eq!(grant(&mut book, promo_lease, ms(0)), Granted::Accepted);
+    let Admission::Held(hold) =
+        book.hold(HoldRequest { funding: Funding::Promo, ..ask(2, 1, 10, 0) })
+    else {
+        panic!("the promo lease covers it")
+    };
+    let promo = Pot { customer: CustomerId::new(1), funding: Funding::Promo };
+    assert_eq!((available(&book, 1), book.available(promo)), (100, 40));
+    let out = settle(&mut book, hold, 10, 1);
+    assert_eq!(money(&out), (10, 0, vec![(5, 10)]), "charged to the promo lease only");
+    assert_eq!(out.record.unwrap().fields().funding, Funding::Promo);
+    assert_eq!(available(&book, 1), 100, "the cash lease is untouched");
     book.debug_check();
 }

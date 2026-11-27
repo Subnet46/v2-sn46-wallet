@@ -19,12 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
+use sn46_types::ids::{AttemptNo, CustomerId, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::{Funding, Lease};
 use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
 use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
-    Admission, BookConfig, Granted, HoldRequest, LeaseBook, Released, SettlePath,
+    Admission, BookConfig, Granted, HoldRequest, LeaseBook, Pot, Released, SettlePath,
 };
 use sn46_wallet::record::{Body, RECORD_BYTES, Seq, SettlementRecord, SpoolRecord};
 use sn46_wallet::sizing::{GrantAsk, GrantRule, Sizing, grant_amount};
@@ -53,7 +53,7 @@ struct Ledger {
     rows: BTreeMap<(usize, u64, u64), Row>,
     tokens: BTreeMap<(usize, u64), u64>,
     /// (request id, attempt) -> (the first record under that identity, what was collected)
-    charges: BTreeMap<(RequestId, sn46_types::ids::AttemptNo), (SettlementRecord, u64)>,
+    charges: BTreeMap<(RequestId, AttemptNo), (SettlementRecord, u64)>,
     collected: BTreeMap<u64, u128>,
     /// Charges no lease covered and the free balance could not pay: on us.
     uncollected: u128,
@@ -232,9 +232,9 @@ struct World {
     now_high: u64,
     next_request: u128,
     /// Every settlement any router produced, by request id.
-    produced: BTreeMap<(RequestId, sn46_types::ids::AttemptNo), Vec<SettlementRecord>>,
+    produced: BTreeMap<(RequestId, AttemptNo), Vec<SettlementRecord>>,
     /// Requests with a settlement that reached a spool file in full.
-    spooled: BTreeSet<(RequestId, sn46_types::ids::AttemptNo)>,
+    spooled: BTreeSet<(RequestId, AttemptNo)>,
     stats: Stats,
 }
 
@@ -330,10 +330,10 @@ impl World {
         let book = &mut self.routers[r].book;
         let ask = match forced {
             Some(units) => {
-                book.ask(CustomerId::new(customer), UnixMillis::new(0)).map(|call| (units, call))
+                book.ask(Pot::cash(CustomerId::new(customer)), now).map(|call| (units, call))
             }
             None => book
-                .want_more(CustomerId::new(customer), now)
+                .want_more(Pot::cash(CustomerId::new(customer)), now)
                 .map(|w| (w.amount.units().get(), w.call_id)),
         };
         let Some((want, call_id)) = ask else { return };
@@ -628,7 +628,8 @@ impl World {
             3..=11 => self.hold(r, b),
             12..=18 => self.settle(r, b),
             19 => {
-                let _unused = self.routers[r].book.give_back(CustomerId::new(b.below(CUSTOMERS)));
+                let _unused =
+                    self.routers[r].book.give_back(Pot::cash(CustomerId::new(b.below(CUSTOMERS))));
             }
             20 => {
                 let now = self.now();
@@ -675,7 +676,7 @@ impl World {
                 }
             }
             for customer in 0..CUSTOMERS {
-                let _unused = router.book.give_back(CustomerId::new(customer));
+                let _unused = router.book.give_back(Pot::cash(CustomerId::new(customer)));
             }
             let _swept = router.book.expire(now);
         }
