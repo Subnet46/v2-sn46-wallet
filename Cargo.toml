@@ -1,0 +1,15 @@
+[package]
+name = "sn46-wallet"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "DRAFT: customer money in one router. Leases, holds, the settlement spool and its batch writer. No I/O."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { path = "../../../sn46-shared/crates/sn46-types" }
+# The record checksum. Already in the tree (sn46-types, measured in experiment M).
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+thiserror = "2"

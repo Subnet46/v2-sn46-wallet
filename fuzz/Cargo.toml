@@ -1,0 +1,51 @@
+[package]
+name = "sn46-wallet-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the workspace: it needs nightly and libFuzzer.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sn46-types = { path = "../../sn46-types" }
+sn46-wallet = { path = ".." }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Fuzzing is where debug_assert! earns its keep: optimised code, assertions and overflow checks on.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "book_model"
+path = "fuzz_targets/book_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spool_replay"
+path = "fuzz_targets/spool_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crash_recover"
+path = "fuzz_targets/crash_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batcher"
+path = "fuzz_targets/batcher.rs"
+test = false
+doc = false
+bench = false

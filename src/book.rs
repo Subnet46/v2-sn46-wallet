@@ -1,0 +1,981 @@
+//! [`LeaseBook`]: every customer's leased money on one router, in memory.
+//!
+//! The rules, each with the corner case that forced it (numbers refer to
+//! `corner-cases-wallet.md`):
+//!
+//! - **R1. One lease, one account of five numbers.** `available + held + charged + returning +
+//!   returned == amount`, always. Money only moves between these five, so a lease can never be
+//!   charged for more than it holds.
+//! - **R2. A hold is all or nothing, and may span the two active leases**, oldest first. Without
+//!   spanning, 6 units left on the old lease and 4 on the new one refuse a hold of 10 although 10
+//!   are available.
+//! - **R3. A hold is closed exactly once.** The book keeps every open hold by request id; a
+//!   settlement or release that does not match an open hold never touches lease money twice. A
+//!   repeated settlement returns the stored result (`fresh == false`). Experiment G's third bug was
+//!   exactly this: a retried settle credited the unused part twice.
+//! - **R4. Tokens only go up.** A grant with a token at or below the newest seen is ignored: it is
+//!   a duplicate delivery, and accepting it would spend the same money twice.
+//! - **R5. An expired or returned lease drains.** It admits nothing new, its unheld money goes back
+//!   at once, and the holds in flight stay reserved in it until they are settled or released; what
+//!   they free goes back too. Their charges are still charges against that lease. Only when the
+//!   last hold is closed does the router send the final return that lets the ledger close the
+//!   lease.
+//! - **R6. No hold outlives its lease by more than `drain_millis_max`.** After that a hold nobody
+//!   closed is reaped and its money returned. If its settlement still arrives it is an orphan. A
+//!   hold of nothing has no lease, so it is reaped `drain_millis_max` after it was taken.
+//! - **R8. A settlement is never refused.** A stream that ran is recorded even when no hold matches
+//!   (reaped, forged, or the hold was lost): the charge is taken from an active lease when one
+//!   covers it, else the record goes out unleased and the ledger collects from the free balance.
+//! - **R9. Time never goes backwards.** The book keeps the highest clock value it was shown, so a
+//!   clock that steps back can never revive an expired lease. While the clock is behind that mark
+//!   the book's timers stand still: nothing expires, nothing is reaped, nobody goes idle.
+//!   Admission, settlement, returns and asking for more all carry on.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
+use sn46_types::money::{Funding, Hold, HoldOutcome, Lease, Settled};
+use sn46_types::outcome::Settlement;
+use sn46_types::request::Caller;
+use sn46_types::units::{Charge, RateCard};
+
+use crate::record::{LeasePart, PARTS_MAX, ReturnFields, ReturnRecord, SettleFields, SettleRecord};
+use crate::sizing::{self, Demand, Sizing};
+use crate::{charge_of, units_of};
+
+/// Leases one customer may have that still admit holds: the old one and its renewal.
+pub const ACTIVE_LEASES_MAX: usize = PARTS_MAX;
+/// Leases one customer may have in the book at all, draining ones included.
+pub const LEASES_PER_CUSTOMER_MAX: usize = 16;
+
+/// After the ledger granted nothing at all, the ask interval is this many times longer.
+const EMPTY_WAIT_FACTOR: u64 = 4;
+
+sn46_types::static_check!(
+    ACTIVE_LEASES_MAX <= LEASES_PER_CUSTOMER_MAX,
+    "the active leases are some of the leases"
+);
+
+/// The limits and timings of one book. Passed explicitly: nothing here has a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BookConfig {
+    /// Holds open at once, over all customers.
+    pub holds_max: u32,
+    /// Customers known at once.
+    pub customers_max: u32,
+    /// Settled request ids remembered, to answer a repeated settlement from memory.
+    pub settled_recent_max: u32,
+    /// A lease stops admitting this long before `expires_at`: the router's clock and the
+    /// ledger's are not the same clock.
+    pub expiry_margin_millis: u64,
+    /// How long after `expires_at` a hold may stay open before it is reaped (rule R6). Set it
+    /// above the longest stream the router allows.
+    pub drain_millis_max: u64,
+    pub sizing: Sizing,
+}
+
+impl BookConfig {
+    /// The numbers recommended in `corner-cases-wallet.md`.
+    pub const RECOMMENDED: Self = Self {
+        holds_max: 65_536,
+        customers_max: 100_000,
+        settled_recent_max: 65_536,
+        expiry_margin_millis: 2_000,
+        drain_millis_max: 900_000,
+        sizing: Sizing::RECOMMENDED,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Admits holds.
+    Active,
+    /// Expired, returned or superseded: admits nothing, waits for its holds (rule R5).
+    Draining,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LeaseState {
+    lease: Lease,
+    phase: Phase,
+    available: u64,
+    held: u64,
+    charged: u64,
+    /// Freed, and not yet handed out by `take_returns`.
+    returning: u64,
+    /// Handed out by `take_returns`.
+    returned: u64,
+}
+
+impl LeaseState {
+    fn debug_check(&self) {
+        let parts = [self.available, self.held, self.charged, self.returning, self.returned];
+        let sum: u128 = parts.iter().map(|&p| u128::from(p)).sum();
+        debug_assert_eq!(sum, u128::from(units_of(self.lease.amount)), "R1: the five add up");
+        debug_assert!(self.lease.token != 0, "token 0 means no lease");
+        if self.phase == Phase::Draining {
+            debug_assert_eq!(self.available, 0, "R5: a draining lease admits nothing");
+        }
+        if self.phase == Phase::Active {
+            debug_assert_eq!(self.returning, 0, "an active lease keeps what its holds free");
+        }
+    }
+
+    /// R5: stop admitting; what is not held goes back.
+    fn retire(&mut self) {
+        self.phase = Phase::Draining;
+        // Cannot overflow: both are parts of `amount` (R1).
+        self.returning = self.returning.saturating_add(self.available);
+        self.available = 0;
+        self.debug_check();
+    }
+
+    /// Money a hold no longer needs.
+    fn give(&mut self, units: u64) {
+        match self.phase {
+            Phase::Active => self.available = self.available.saturating_add(units),
+            Phase::Draining => self.returning = self.returning.saturating_add(units),
+        }
+    }
+
+    const fn closable(&self) -> bool {
+        matches!(self.phase, Phase::Draining) && self.held == 0
+    }
+
+    const fn pending(&self) -> bool {
+        self.returning > 0 || self.closable()
+    }
+}
+
+/// One lease's share of one hold. Token 0: no share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    token: u64,
+    units: u64,
+}
+
+const NO_PART: Part = Part { token: 0, units: 0 };
+
+#[derive(Debug, Clone, Copy)]
+struct HoldEntry {
+    customer: CustomerId,
+    units: u64,
+    /// When it was taken. A hold of nothing has no lease whose expiry could reap it (R6), so
+    /// its own age does.
+    opened_millis: u64,
+    parts: [Part; ACTIVE_LEASES_MAX],
+}
+
+#[derive(Debug, Default)]
+struct Account {
+    /// By rising token.
+    leases: Vec<LeaseState>,
+    /// R4: the newest token seen, accepted or not.
+    token_high: u64,
+    /// The latest `expires_at` seen: the account may be forgotten only after it.
+    expires_high: u64,
+    demand: Demand,
+    /// What `want_more` last asked for, to tell a short grant from a full one.
+    wanted: u64,
+    /// After a short grant: no asking before this time.
+    quiet_until_millis: u64,
+}
+
+impl Account {
+    fn available(&self) -> u128 {
+        self.leases.iter().map(|l| u128::from(l.available)).sum()
+    }
+
+    fn lease_mut(&mut self, token: u64) -> Option<&mut LeaseState> {
+        self.leases.iter_mut().find(|l| l.lease.token == token)
+    }
+
+    fn active(&self) -> usize {
+        self.leases.iter().filter(|l| l.phase == Phase::Active).count()
+    }
+
+    fn pending(&self) -> bool {
+        self.leases.iter().any(LeaseState::pending)
+    }
+
+    /// R2: take `units` from the active leases, oldest first, or nothing at all.
+    fn take(&mut self, units: u64) -> Option<[Part; ACTIVE_LEASES_MAX]> {
+        if self.available() < u128::from(units) {
+            return None;
+        }
+        let mut parts = [NO_PART; ACTIVE_LEASES_MAX];
+        let mut slots = parts.iter_mut();
+        let mut remaining = units;
+        for lease in self.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
+            let share = lease.available.min(remaining);
+            if share == 0 {
+                continue;
+            }
+            let Some(slot) = slots.next() else { break };
+            lease.available = lease.available.saturating_sub(share);
+            lease.held = lease.held.saturating_add(share);
+            remaining = remaining.saturating_sub(share);
+            *slot = Part { token: lease.lease.token, units: share };
+            lease.debug_check();
+        }
+        debug_assert_eq!(remaining, 0, "the active leases covered it, and there are at most two");
+        self.retire_exhausted();
+        Some(parts)
+    }
+
+    /// An active lease with nothing left, behind a newer active one, has done its work: let it
+    /// drain so the ledger can close it. A lone empty lease stays: settlements refill it.
+    fn retire_exhausted(&mut self) {
+        let mut newer_active = false;
+        for lease in self.leases.iter_mut().rev() {
+            if lease.phase != Phase::Active {
+                continue;
+            }
+            if newer_active && lease.available == 0 {
+                lease.retire();
+            }
+            newer_active = true;
+        }
+    }
+
+    /// Close a hold: charge `charged` to its leases, oldest first, and free the rest.
+    fn close(&mut self, entry: &HoldEntry, charged: u64) -> [LeasePart; PARTS_MAX] {
+        debug_assert!(charged <= entry.units, "never charge more than was held");
+        let mut out = [LeasePart::NONE; PARTS_MAX];
+        let mut remaining = charged;
+        for (part, slot) in entry.parts.iter().zip(out.iter_mut()) {
+            if part.token == 0 {
+                continue;
+            }
+            let Some(lease) = self.lease_mut(part.token) else {
+                debug_assert!(false, "R5: a lease with a hold against it is never removed");
+                continue;
+            };
+            let take = part.units.min(remaining);
+            debug_assert!(lease.held >= part.units, "the lease holds what the hold says");
+            lease.held = lease.held.saturating_sub(part.units);
+            lease.charged = lease.charged.saturating_add(take);
+            lease.give(part.units.saturating_sub(take));
+            remaining = remaining.saturating_sub(take);
+            if take > 0 {
+                *slot = LeasePart { token: part.token, amount: charge_of(take) };
+            }
+            lease.debug_check();
+        }
+        debug_assert!(remaining == 0 || entry.parts == [NO_PART; ACTIVE_LEASES_MAX]);
+        out
+    }
+}
+
+/// A request to set money aside. Named fields: the amount and the time are both numbers.
+#[derive(Debug, Clone, Copy)]
+pub struct HoldRequest {
+    pub request: RequestId,
+    pub caller: Caller,
+    pub amount: Charge,
+    pub rate: RateCard,
+    pub funding: Funding,
+    pub now: UnixMillis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldRefusal {
+    /// R3: this request id has an open hold or was settled a moment ago.
+    DuplicateRequest,
+    /// `holds_max` holds are open.
+    TooManyHolds,
+}
+
+/// What `hold` answered.
+#[derive(Debug)]
+pub enum Admission {
+    Held(Hold),
+    /// Not enough leased money on this router. Ask `want_more`.
+    Insufficient {
+        available: Charge,
+    },
+    Refused(HoldRefusal),
+}
+
+impl Admission {
+    /// As `sn46-types` words it. A refusal has no place there, so it is the error.
+    pub fn into_outcome(self) -> Result<HoldOutcome, HoldRefusal> {
+        match self {
+            Self::Held(hold) => Ok(HoldOutcome::Held(hold)),
+            Self::Insufficient { available } => Ok(HoldOutcome::Insufficient { available }),
+            Self::Refused(why) => Err(why),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantRefusal {
+    /// Token 0 means "no lease" on the wire. Nothing can be returned under it either.
+    ZeroToken,
+    /// R4: at or below the newest token seen. A duplicate delivery: ignore it, return nothing.
+    StaleToken,
+    /// Already past `expires_at` (less the margin) on arrival.
+    AlreadyExpired,
+    /// `LEASES_PER_CUSTOMER_MAX` leases are still draining.
+    TooManyLeases,
+    /// `customers_max` customers are known.
+    TooManyCustomers,
+}
+
+/// What `grant` did with a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a refused lease may carry money that must go back to the ledger"]
+pub enum Granted {
+    Accepted,
+    /// A lease of zero: the balance is empty. Remembered as the newest token, nothing else.
+    Empty,
+    /// Not taken. When `give_back` is set the whole lease must be appended to the spool as a
+    /// return, or its money stays out of circulation until the ledger's sweeper finds it.
+    Refused {
+        reason: GrantRefusal,
+        give_back: Option<ReturnRecord>,
+    },
+}
+
+/// How a settlement found its hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlePath {
+    /// The hold was open: the normal case.
+    Tracked,
+    /// R3: settled a moment ago; the stored result is returned and nothing moves.
+    Repeat,
+    /// R8: no matching open hold. `leased` says whether an active lease covered the charge.
+    Orphan { leased: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the record must be appended to the spool"]
+pub struct SettleOutcome {
+    pub settled: Settled,
+    /// What to append to the spool. `None` only for a repeat.
+    pub record: Option<SettleRecord>,
+    pub path: SettlePath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    Freed,
+    /// No matching open hold: nothing moved.
+    Unknown,
+}
+
+/// What one call of `expire` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Expired {
+    pub leases_expired: u32,
+    pub holds_reaped: u32,
+    pub customers_idled: u32,
+    pub accounts_pruned: u32,
+}
+
+/// Counts since the book was made. `holds_issued` equals the three ways a hold closes plus the
+/// holds still open: that is "exactly once" as a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counters {
+    pub holds_issued: u64,
+    pub holds_settled: u64,
+    pub holds_released: u64,
+    pub holds_reaped: u64,
+    pub settles_repeated: u64,
+    pub settles_orphan_leased: u64,
+    pub settles_orphan_unleased: u64,
+    pub releases_unknown: u64,
+    pub grants_refused: u64,
+}
+
+/// One lease as the book holds it, for tests, metrics and the fuzzers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseView {
+    pub lease: Lease,
+    pub phase: Phase,
+    pub available: u64,
+    pub held: u64,
+    pub charged: u64,
+    pub returning: u64,
+    pub returned: u64,
+}
+
+/// The in-memory state for all customers on one router. See the module comment for the rules.
+#[derive(Debug)]
+pub struct LeaseBook {
+    config: BookConfig,
+    accounts: BTreeMap<CustomerId, Account>,
+    holds: BTreeMap<RequestId, HoldEntry>,
+    recent: BTreeMap<RequestId, Settled>,
+    recent_order: VecDeque<RequestId>,
+    /// Customers with something for `take_returns`.
+    dirty: BTreeSet<CustomerId>,
+    now_millis: u64,
+    counters: Counters,
+}
+
+impl LeaseBook {
+    pub fn new(config: BookConfig) -> Self {
+        config.sizing.debug_check();
+        debug_assert!(config.holds_max > 0, "a book that can hold nothing is a mistake");
+        Self {
+            config,
+            accounts: BTreeMap::new(),
+            holds: BTreeMap::new(),
+            recent: BTreeMap::new(),
+            recent_order: VecDeque::new(),
+            dirty: BTreeSet::new(),
+            now_millis: 0,
+            counters: Counters::default(),
+        }
+    }
+
+    /// R9: the book's clock is the highest value it was ever shown.
+    fn tick(&mut self, now: UnixMillis) -> u64 {
+        self.now_millis = self.now_millis.max(now.get());
+        self.now_millis
+    }
+
+    fn refresh_dirty(&mut self, customer: CustomerId) {
+        let pending = self.accounts.get(&customer).is_some_and(Account::pending);
+        if pending {
+            self.dirty.insert(customer);
+        } else {
+            self.dirty.remove(&customer);
+        }
+    }
+
+    /// The account, made on first sight while there is room for another customer.
+    fn account_or_new(&mut self, customer: CustomerId) -> Option<&mut Account> {
+        let room = self.accounts.len() < self.config.customers_max as usize;
+        if !room && !self.accounts.contains_key(&customer) {
+            return None;
+        }
+        Some(self.accounts.entry(customer).or_default())
+    }
+
+    /// Take a lease the ledger granted.
+    pub fn grant(&mut self, lease: Lease, now: UnixMillis) -> Granted {
+        let now = self.tick(now);
+        let outcome = self.grant_inner(lease, now);
+        if matches!(outcome, Granted::Refused { .. }) {
+            self.counters.grants_refused = self.counters.grants_refused.saturating_add(1);
+        }
+        self.refresh_dirty(lease.customer);
+        self.debug_check_customer(lease.customer);
+        outcome
+    }
+
+    fn grant_inner(&mut self, lease: Lease, now: u64) -> Granted {
+        let refuse = |reason, returnable: bool| {
+            let whole = ReturnFields {
+                customer: lease.customer,
+                token: lease.token,
+                amount: lease.amount,
+                last: true,
+                at: UnixMillis::new(now),
+            };
+            let give_back = if returnable { ReturnRecord::new(whole).ok() } else { None };
+            Granted::Refused { reason, give_back }
+        };
+        if lease.token == 0 {
+            return refuse(GrantRefusal::ZeroToken, false);
+        }
+        let margin = self.config.expiry_margin_millis;
+        let interval = self.config.sizing.ask_interval_millis;
+        let Some(account) = self.account_or_new(lease.customer) else {
+            return refuse(GrantRefusal::TooManyCustomers, true);
+        };
+        if lease.token <= account.token_high {
+            return refuse(GrantRefusal::StaleToken, false);
+        }
+        account.token_high = lease.token;
+        account.expires_high = account.expires_high.max(lease.expires_at.get());
+        if units_of(lease.amount) < account.wanted {
+            // The ledger gave less than was asked: the balance is running out. Do not ask
+            // again at once; after a grant of nothing, wait four times as long.
+            let empty = units_of(lease.amount) == 0;
+            let wait = if empty { interval.saturating_mul(EMPTY_WAIT_FACTOR) } else { interval };
+            account.quiet_until_millis = now.saturating_add(wait);
+        }
+        account.wanted = 0;
+        if units_of(lease.amount) == 0 {
+            return Granted::Empty;
+        }
+        if lease.expires_at.get() <= now.saturating_add(margin) {
+            return refuse(GrantRefusal::AlreadyExpired, true);
+        }
+        if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
+            return refuse(GrantRefusal::TooManyLeases, true);
+        }
+        if account.active() >= ACTIVE_LEASES_MAX {
+            // A third active lease: the oldest gives up its remainder (a hold spans two).
+            if let Some(oldest) = account.leases.iter_mut().find(|l| l.phase == Phase::Active) {
+                oldest.retire();
+            }
+        }
+        debug_assert!(account.leases.last().is_none_or(|l| l.lease.token < lease.token));
+        account.leases.push(LeaseState {
+            lease,
+            phase: Phase::Active,
+            available: units_of(lease.amount),
+            held: 0,
+            charged: 0,
+            returning: 0,
+            returned: 0,
+        });
+        account.retire_exhausted();
+        Granted::Accepted
+    }
+
+    /// Set money aside for one request. Never overdraws: the money comes out of leases the
+    /// ledger has already subtracted from the balance.
+    pub fn hold(&mut self, ask: HoldRequest) -> Admission {
+        let now = self.tick(ask.now);
+        let customer = ask.caller.customer;
+        self.expire_customer(customer, now);
+        if self.holds.contains_key(&ask.request) || self.recent.contains_key(&ask.request) {
+            return Admission::Refused(HoldRefusal::DuplicateRequest);
+        }
+        if self.holds.len() >= self.config.holds_max as usize {
+            return Admission::Refused(HoldRefusal::TooManyHolds);
+        }
+        let units = units_of(ask.amount);
+        let sizing = self.config.sizing;
+        let parts = if units == 0 {
+            // A hold of nothing needs no lease. It is still a hold: tracked, closed once.
+            [NO_PART; ACTIVE_LEASES_MAX]
+        } else {
+            let Some(account) = self.account_or_new(customer) else {
+                return Admission::Insufficient { available: Charge::ZERO };
+            };
+            let Some(parts) = account.take(units) else {
+                account.demand.refused(&sizing, units, now);
+                let available = u64::try_from(account.available()).unwrap_or(u64::MAX);
+                return Admission::Insufficient { available: charge_of(available) };
+            };
+            account.demand.admitted(&sizing, units, now);
+            parts
+        };
+        self.holds.insert(ask.request, HoldEntry { customer, units, opened_millis: now, parts });
+        self.counters.holds_issued = self.counters.holds_issued.saturating_add(1);
+        self.refresh_dirty(customer);
+        self.debug_check_customer(customer);
+        Admission::Held(Hold::issued_by_wallet(
+            ask.request,
+            ask.caller,
+            ask.amount,
+            ask.rate,
+            ask.funding,
+        ))
+    }
+
+    /// The open hold this value stands for, removed from the book, if there is one. A hold whose
+    /// customer or amount differs from the book's is not ours (rule R3).
+    fn take_entry(&mut self, hold: &Hold) -> Option<HoldEntry> {
+        let entry = self.holds.get(&hold.request())?;
+        if entry.customer != hold.caller().customer || entry.units != units_of(hold.amount()) {
+            return None;
+        }
+        self.holds.remove(&hold.request())
+    }
+
+    /// Close a request that produced output. Always succeeds (rule R8).
+    pub fn settle(&mut self, settlement: Settlement, now: UnixMillis) -> SettleOutcome {
+        let now = self.tick(now);
+        let customer = settlement.hold().caller().customer;
+        let computed = settlement.compute();
+        let charged = units_of(computed.charged);
+        let (parts, path) = if let Some(entry) = self.take_entry(settlement.hold()) {
+            let parts = match self.accounts.get_mut(&customer) {
+                Some(account) => account.close(&entry, charged),
+                None => {
+                    debug_assert_eq!(entry.units, 0, "only a hold of nothing has no account");
+                    [LeasePart::NONE; PARTS_MAX]
+                }
+            };
+            self.counters.holds_settled = self.counters.holds_settled.saturating_add(1);
+            (parts, SettlePath::Tracked)
+        } else if let Some(stored) = self.recent.get(&settlement.request()) {
+            self.counters.settles_repeated = self.counters.settles_repeated.saturating_add(1);
+            let settled = Settled { fresh: false, ..*stored };
+            return SettleOutcome { settled, record: None, path: SettlePath::Repeat };
+        } else {
+            self.settle_orphan(customer, charged)
+        };
+        self.remember(settlement.request(), computed);
+        self.refresh_dirty(customer);
+        self.debug_check_customer(customer);
+        let record = settle_record(&settlement, computed, parts, now);
+        debug_assert!(record.is_some(), "a computed settlement is always a valid record");
+        SettleOutcome { settled: computed, record, path }
+    }
+
+    /// R8: charge an active lease when one covers it, else leave it to the ledger.
+    fn settle_orphan(
+        &mut self,
+        customer: CustomerId,
+        charged: u64,
+    ) -> ([LeasePart; PARTS_MAX], SettlePath) {
+        let taken = match self.accounts.get_mut(&customer) {
+            Some(account) if charged > 0 => account.take(charged).map(|parts| {
+                let entry = HoldEntry { customer, units: charged, opened_millis: 0, parts };
+                account.close(&entry, charged)
+            }),
+            _ => None,
+        };
+        let leased = taken.is_some();
+        if leased {
+            self.counters.settles_orphan_leased =
+                self.counters.settles_orphan_leased.saturating_add(1);
+        } else {
+            self.counters.settles_orphan_unleased =
+                self.counters.settles_orphan_unleased.saturating_add(1);
+        }
+        (taken.unwrap_or([LeasePart::NONE; PARTS_MAX]), SettlePath::Orphan { leased })
+    }
+
+    /// R3: remember the result, forgetting the oldest when full.
+    fn remember(&mut self, request: RequestId, settled: Settled) {
+        let max = self.config.settled_recent_max as usize;
+        if max == 0 {
+            return;
+        }
+        if self.recent.insert(request, settled).is_none() {
+            self.recent_order.push_back(request);
+        }
+        if self.recent_order.len() > max
+            && let Some(oldest) = self.recent_order.pop_front()
+        {
+            self.recent.remove(&oldest);
+        }
+        debug_assert_eq!(self.recent.len(), self.recent_order.len());
+        debug_assert!(self.recent.len() <= max);
+    }
+
+    /// Close a request that produced no output: all of its hold is free again.
+    pub fn release(&mut self, hold: Hold) -> Released {
+        let customer = hold.caller().customer;
+        let Some(entry) = self.take_entry(&hold) else {
+            self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
+            return Released::Unknown;
+        };
+        if let Some(account) = self.accounts.get_mut(&customer) {
+            let parts = account.close(&entry, 0);
+            debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "a release charges nothing");
+        }
+        self.counters.holds_released = self.counters.holds_released.saturating_add(1);
+        self.refresh_dirty(customer);
+        self.debug_check_customer(customer);
+        Released::Freed
+    }
+
+    /// How much more to ask the ledger for, or `None`. See [`sizing::want`]. The book remembers
+    /// what it asked: a grant that comes back smaller starts the ask interval.
+    ///
+    /// The caller keeps ONE lease request in flight per customer and applies grants in the
+    /// order the ledger issued them (rule R4 treats an out-of-order token as a duplicate).
+    pub fn want_more(&mut self, customer: CustomerId, now: UnixMillis) -> Option<Charge> {
+        let shown = now.get();
+        let now = self.tick(now);
+        let sizing = self.config.sizing;
+        let account = self.accounts.get_mut(&customer)?;
+        if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
+            return None;
+        }
+        // The wait after a short grant is measured on the clock as shown, not on the book's
+        // high-water mark: after a clock step backwards the high-water mark stands still (R9),
+        // and a wait measured on it would keep the router from asking for as long as the step
+        // was. A wait longer than any this code sets can only come from such a step.
+        let wait_max = sizing.ask_interval_millis.saturating_mul(EMPTY_WAIT_FACTOR);
+        let remaining = account.quiet_until_millis.saturating_sub(shown);
+        if remaining > 0 && remaining <= wait_max {
+            return None;
+        }
+        let want = sizing::want(&sizing, &account.demand, account.available(), now)?;
+        debug_assert!(want > 0, "asking for nothing is not asking");
+        account.wanted = want;
+        Some(charge_of(want))
+    }
+
+    /// Stop using this customer's leases: what is not held goes back (collect it with
+    /// `take_returns`), holds in flight drain (rule R5). Returns the unused amount.
+    pub fn give_back(&mut self, customer: CustomerId) -> Charge {
+        let Some(account) = self.accounts.get_mut(&customer) else {
+            return Charge::ZERO;
+        };
+        let unused = u64::try_from(account.available()).unwrap_or(u64::MAX);
+        for lease in account.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
+            lease.retire();
+        }
+        debug_assert_eq!(account.available(), 0, "nothing is admitted after a give-back");
+        self.refresh_dirty(customer);
+        self.debug_check_customer(customer);
+        charge_of(unused)
+    }
+
+    /// R5 for one customer: leases past their time stop admitting.
+    fn expire_customer(&mut self, customer: CustomerId, now: u64) -> u32 {
+        let margin = self.config.expiry_margin_millis;
+        let Some(account) = self.accounts.get_mut(&customer) else {
+            return 0;
+        };
+        let mut expired = 0u32;
+        for lease in account.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
+            if lease.lease.expires_at.get() <= now.saturating_add(margin) {
+                lease.retire();
+                expired = expired.saturating_add(1);
+            }
+        }
+        if expired > 0 {
+            self.refresh_dirty(customer);
+        }
+        expired
+    }
+
+    /// The periodic sweep: expire leases (R5), return the leases of idle customers, reap holds
+    /// that outlived their lease (R6), forget customers with nothing left.
+    pub fn expire(&mut self, now: UnixMillis) -> Expired {
+        let now = self.tick(now);
+        let mut done = Expired::default();
+        let sizing = self.config.sizing;
+        let customers: Vec<CustomerId> = self.accounts.keys().copied().collect();
+        let mut overdue: Vec<(CustomerId, u64)> = Vec::new();
+        for customer in customers {
+            done.leases_expired =
+                done.leases_expired.saturating_add(self.expire_customer(customer, now));
+            let Some(account) = self.accounts.get_mut(&customer) else { continue };
+            if account.active() > 0 && account.demand.idle(&sizing, now) {
+                account.leases.iter_mut().filter(|l| l.phase == Phase::Active).for_each(|l| {
+                    l.retire();
+                });
+                done.customers_idled = done.customers_idled.saturating_add(1);
+            }
+            let drain = self.config.drain_millis_max;
+            for lease in account.leases.iter().filter(|l| l.held > 0) {
+                let deadline = lease.lease.expires_at.get().saturating_add(drain);
+                if lease.phase == Phase::Draining && now >= deadline {
+                    overdue.push((customer, lease.lease.token));
+                }
+            }
+            let forgettable = account.leases.is_empty()
+                && account.demand.idle(&sizing, now)
+                && now > account.expires_high.saturating_add(self.config.expiry_margin_millis);
+            if forgettable {
+                self.accounts.remove(&customer);
+                done.accounts_pruned = done.accounts_pruned.saturating_add(1);
+            }
+            self.refresh_dirty(customer);
+        }
+        done.holds_reaped = self.reap(&overdue, now);
+        done
+    }
+
+    /// R6: close, as released, every hold with a share in an overdue lease, and every hold of
+    /// nothing older than the drain time.
+    fn reap(&mut self, overdue: &[(CustomerId, u64)], now: u64) -> u32 {
+        let drain = self.config.drain_millis_max;
+        let doomed_entry = |entry: &HoldEntry| {
+            if entry.units == 0 {
+                return now >= entry.opened_millis.saturating_add(drain);
+            }
+            entry.parts.iter().any(|p| p.token != 0 && overdue.contains(&(entry.customer, p.token)))
+        };
+        let doomed: Vec<RequestId> =
+            self.holds.iter().filter(|(_, e)| doomed_entry(e)).map(|(r, _)| *r).collect();
+        let mut reaped = 0u32;
+        for request in doomed {
+            let Some(entry) = self.holds.remove(&request) else { continue };
+            if let Some(account) = self.accounts.get_mut(&entry.customer) {
+                let _charged_nothing = account.close(&entry, 0);
+            }
+            reaped = reaped.saturating_add(1);
+            self.refresh_dirty(entry.customer);
+        }
+        self.counters.holds_reaped = self.counters.holds_reaped.saturating_add(u64::from(reaped));
+        reaped
+    }
+
+    /// Collect up to `max` returns for the spool, removing the leases that are finished. A
+    /// return handed out here is the caller's to deliver: the book counts it as returned.
+    pub fn take_returns(&mut self, max: u32, out: &mut Vec<ReturnRecord>) -> u32 {
+        let at = UnixMillis::new(self.now_millis);
+        let mut taken = 0u32;
+        while taken < max {
+            let Some(&customer) = self.dirty.first() else { break };
+            let Some(account) = self.accounts.get_mut(&customer) else {
+                debug_assert!(false, "a dirty customer has an account");
+                self.dirty.remove(&customer);
+                continue;
+            };
+            let mut index = 0usize;
+            while taken < max {
+                let Some(lease) = account.leases.get_mut(index) else { break };
+                if !lease.pending() {
+                    index = index.saturating_add(1);
+                    continue;
+                }
+                let fields = ReturnFields {
+                    customer,
+                    token: lease.lease.token,
+                    amount: charge_of(lease.returning),
+                    last: lease.closable(),
+                    at,
+                };
+                lease.returned = lease.returned.saturating_add(lease.returning);
+                lease.returning = 0;
+                lease.debug_check();
+                debug_assert!(!lease.pending() || fields.last, "only a final return is left");
+                if fields.last {
+                    // The final return is out: the lease is finished and forgotten.
+                    account.leases.remove(index);
+                } else {
+                    index = index.saturating_add(1);
+                }
+                match ReturnRecord::new(fields) {
+                    Ok(record) => out.push(record),
+                    Err(_) => debug_assert!(false, "a lease in the book has a non-zero token"),
+                }
+                taken = taken.saturating_add(1);
+            }
+            self.refresh_dirty(customer);
+            if taken >= max {
+                break;
+            }
+        }
+        taken
+    }
+}
+
+fn settle_record(
+    settlement: &Settlement,
+    computed: Settled,
+    parts: [LeasePart; PARTS_MAX],
+    now: u64,
+) -> Option<SettleRecord> {
+    let hold = settlement.hold();
+    computed.debug_check(hold.amount());
+    SettleRecord::new(SettleFields {
+        request: hold.request(),
+        caller: hold.caller(),
+        held: hold.amount(),
+        priced: computed.priced,
+        charged: computed.charged,
+        shortfall: computed.shortfall,
+        owed: computed.owed,
+        parts,
+        served: *settlement.served(),
+        funding: hold.funding(),
+        slot: settlement.slot(),
+        provider: settlement.provider(),
+        model: hold.rate().model(),
+        rate_version: hold.rate().version(),
+        at: UnixMillis::new(now),
+    })
+    .ok()
+}
+
+// ------------------------------------------------------------------ views and checks
+
+impl LeaseBook {
+    pub const fn config(&self) -> &BookConfig {
+        &self.config
+    }
+    pub const fn counters(&self) -> Counters {
+        self.counters
+    }
+    pub fn holds_open(&self) -> u32 {
+        u32::try_from(self.holds.len()).unwrap_or(u32::MAX)
+    }
+    pub fn customers(&self) -> u32 {
+        u32::try_from(self.accounts.len()).unwrap_or(u32::MAX)
+    }
+    /// True when `take_returns` has something to hand out.
+    pub fn returns_pending(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+    /// What the customer can still be admitted against on this router.
+    pub fn available(&self, customer: CustomerId) -> u128 {
+        self.accounts.get(&customer).map_or(0, Account::available)
+    }
+    /// The customer's leases, oldest first.
+    pub fn leases(&self, customer: CustomerId) -> Vec<LeaseView> {
+        let Some(account) = self.accounts.get(&customer) else {
+            return Vec::new();
+        };
+        account
+            .leases
+            .iter()
+            .map(|l| LeaseView {
+                lease: l.lease,
+                phase: l.phase,
+                available: l.available,
+                held: l.held,
+                charged: l.charged,
+                returning: l.returning,
+                returned: l.returned,
+            })
+            .collect()
+    }
+
+    /// The cheap check, run after every operation on a customer.
+    fn debug_check_customer(&self, customer: CustomerId) {
+        let Some(account) = self.accounts.get(&customer) else {
+            return;
+        };
+        debug_assert!(account.leases.len() <= LEASES_PER_CUSTOMER_MAX);
+        debug_assert!(account.active() <= ACTIVE_LEASES_MAX);
+        let mut previous = 0u64;
+        for lease in &account.leases {
+            lease.debug_check();
+            debug_assert_eq!(lease.lease.customer, customer);
+            debug_assert!(lease.lease.token > previous, "R4: leases are kept by rising token");
+            debug_assert!(lease.lease.token <= account.token_high);
+            previous = lease.lease.token;
+        }
+        debug_assert_eq!(self.dirty.contains(&customer), account.pending());
+    }
+
+    /// Every invariant of the book, checked in full. Linear in customers and open holds: for
+    /// tests and fuzzers, not for the request path.
+    pub fn debug_check(&self) {
+        debug_assert!(self.holds.len() <= self.config.holds_max as usize);
+        debug_assert!(self.accounts.len() <= self.config.customers_max as usize);
+        debug_assert!(self.recent.len() <= self.config.settled_recent_max as usize);
+        debug_assert_eq!(self.recent.len(), self.recent_order.len());
+        let c = &self.counters;
+        let closed =
+            c.holds_settled.saturating_add(c.holds_released).saturating_add(c.holds_reaped);
+        debug_assert_eq!(
+            c.holds_issued,
+            closed.saturating_add(self.holds.len() as u64),
+            "R3: every hold issued is open or was closed exactly once"
+        );
+        self.debug_check_holds();
+        for customer in &self.dirty {
+            debug_assert!(self.accounts.contains_key(customer));
+        }
+    }
+
+    /// The open holds and the leases agree on what is held.
+    fn debug_check_holds(&self) {
+        let mut held: BTreeMap<(CustomerId, u64), u128> = BTreeMap::new();
+        for entry in self.holds.values() {
+            let sum: u128 = entry.parts.iter().map(|p| u128::from(p.units)).sum();
+            debug_assert_eq!(sum, u128::from(entry.units), "R2: the parts are the hold");
+            for part in entry.parts.iter().filter(|p| p.token != 0) {
+                debug_assert!(part.units > 0, "a part with a token carries money");
+                let total = held.entry((entry.customer, part.token)).or_default();
+                *total = total.saturating_add(u128::from(part.units));
+            }
+        }
+        for (&customer, account) in &self.accounts {
+            self.debug_check_customer(customer);
+            for lease in &account.leases {
+                let open = held.remove(&(customer, lease.lease.token)).unwrap_or(0);
+                debug_assert_eq!(u128::from(lease.held), open, "held is the sum of open holds");
+            }
+        }
+        debug_assert!(held.is_empty(), "R5: every open hold's lease is still in the book");
+    }
+}
