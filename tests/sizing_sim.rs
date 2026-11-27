@@ -12,10 +12,11 @@ use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId,
     RouterInstance, SlotId, SlotNo, Uid, UnixMillis,
 };
-use sn46_types::money::{Funding, Hold, Lease};
-use sn46_types::outcome::{AttemptFacts, Served, Settlement};
+use sn46_types::money::{Funding, Lease};
+use sn46_types::outcome::{AttemptFacts, Served};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, PerToken, Rate, RateCard, Tokens, Units};
+use sn46_wallet::book::Hold;
 use sn46_wallet::book::{Admission, BookConfig, Granted, HoldRequest, LeaseBook};
 use sn46_wallet::sizing::{GrantAsk, GrantRule, Sizing, grant_amount};
 
@@ -230,7 +231,7 @@ impl Sim {
                 };
                 let served =
                     Served::Completed { provider: Tokens::uncached(0, CHARGE_TOKENS), ours: None };
-                let settlement = Settlement::new(hold, facts(slot, Provider::DeepInfra), served);
+                let settlement = hold.settle(facts(slot, Provider::DeepInfra), served);
                 let outcome = self.routers[r].book.settle(settlement, now);
                 self.out.charged += outcome.settled.charged.units().get();
             }
@@ -365,10 +366,8 @@ fn a_thousand_small_customers_strand_nothing_once_idle() {
         };
         let Admission::Held(hold) = book.hold(ask) else { panic!("101 covers 100") };
         let served = Served::Completed { provider: Tokens::uncached(0, 100), ours: None };
-        let settled = book.settle(
-            Settlement::new(hold, facts(slot, Provider::DeepInfra), served),
-            UnixMillis::new(2),
-        );
+        let settled =
+            book.settle(hold.settle(facts(slot, Provider::DeepInfra), served), UnixMillis::new(2));
         assert_eq!(settled.settled.charged.units().get(), 100);
     }
     let stranded: u128 = (0..1_000).map(|c| book.available(CustomerId::new(c))).sum();

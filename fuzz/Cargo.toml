@@ -12,8 +12,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3432252dd0877c7ed950a62cb6873b53a2ea7d57" }
-sn46-wallet = { path = ".." }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "1247cff496995430c2147e77181629b951bd1055" }
+sn46-wallet = { path = "..", features = ["test-support"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Fuzzing is where debug_assert! earns its keep: optimised code, assertions and overflow checks on.

@@ -10,10 +10,11 @@ mod harness;
 use harness::spool_fuzz::MemorySink;
 use harness::{HoldMeta, caller, card, charge, facts, request, slot};
 use sn46_types::ids::{CustomerId, Provider, RouterInstance, UnixMillis};
-use sn46_types::money::{Funding, Hold, Lease};
-use sn46_types::outcome::{FaultSide, Served, Settlement};
+use sn46_types::money::{Funding, Lease};
+use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::units::Tokens;
 use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
+use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
     LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Released, SettleOutcome, SettlePath,
@@ -111,7 +112,7 @@ fn priced(price: u64) -> Served {
 }
 
 fn settle(book: &mut LeaseBook, hold: Hold, price: u64, now: u64) -> SettleOutcome {
-    book.settle(Settlement::new(hold, facts(slot(), Provider::DeepInfra), priced(price)), ms(now))
+    book.settle(hold.settle(facts(slot(), Provider::DeepInfra), priced(price)), ms(now))
 }
 
 /// (charged, shortfall, parts as (token, units))
@@ -237,8 +238,7 @@ fn outcomes_that_charge_nothing_free_the_whole_hold() {
     for (id, side) in [(1, FaultSide::Miner), (2, FaultSide::Router)] {
         let hold = held(&mut book, id, 1, 40, 0);
         let served = Served::Interrupted { side, delivered: Tokens::uncached(5, 5) };
-        let out =
-            book.settle(Settlement::new(hold, facts(slot(), Provider::Surplus), served), ms(1));
+        let out = book.settle(hold.settle(facts(slot(), Provider::Surplus), served), ms(1));
         assert_eq!(money(&out), (0, 0, vec![]));
         // the miner is paid when the router broke the stream: that one is on us
         assert_eq!(out.settled.owed.units().get() > 0, side == FaultSide::Router);
@@ -584,7 +584,7 @@ fn u64_max_amounts_do_not_overflow() {
     );
     // priced far above u64: saturates, charged is the hold, shortfall is the rest of u64
     let huge = Served::Completed { provider: Tokens::uncached(u64::MAX, u64::MAX), ours: None };
-    let out = book.settle(Settlement::new(a, facts(slot(), Provider::DeepInfra), huge), ms(1));
+    let out = book.settle(a.settle(facts(slot(), Provider::DeepInfra), huge), ms(1));
     assert_eq!(money(&out), (u64::MAX, 0, vec![(1, u64::MAX)]));
     assert_eq!(book.release(b), Released::Freed);
     assert_eq!(book.give_back(CustomerId::new(1)), charge(u64::MAX));

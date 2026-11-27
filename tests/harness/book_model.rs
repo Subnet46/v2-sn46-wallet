@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
-use sn46_types::money::{Funding, Hold, Lease, Settled};
-use sn46_types::outcome::Settlement;
+use sn46_types::money::{Funding, Lease, Settled};
+use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     ACTIVE_LEASES_MAX, Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
     LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Released, SettlePath,
@@ -652,7 +652,7 @@ impl Run {
 
     fn settle(&mut self, b: &mut Bytes<'_>) {
         let Some((hold, meta)) = self.pick(b) else { return };
-        let settlement = Settlement::new(hold, facts(slot(), provider(b.u8())), served(b));
+        let settlement = hold.settle(facts(slot(), provider(b.u8())), served(b));
         let computed = settlement.compute();
         let got = self.book.settle(settlement, UnixMillis::new(self.now));
         let (path, parts, stored) = self.model.settle(&meta, computed, self.now);

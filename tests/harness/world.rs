@@ -20,9 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
-use sn46_types::money::{Funding, Hold, Lease};
-use sn46_types::outcome::Settlement;
+use sn46_types::money::{Funding, Lease};
 use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
+use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     Admission, BookConfig, Granted, HoldRequest, LeaseBook, Released, SettlePath,
 };
@@ -437,7 +437,7 @@ impl World {
             assert!(matches!(released, Released::Freed | Released::Unknown));
             return;
         }
-        let settlement = Settlement::new(hold, facts(slot(), provider(b.u8())), served(b));
+        let settlement = hold.settle(facts(slot(), provider(b.u8())), served(b));
         let outcome = router.book.settle(settlement, now);
         let Some(record) = outcome.record else {
             assert_eq!(outcome.path, SettlePath::Repeat);

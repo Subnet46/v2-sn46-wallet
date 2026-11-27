@@ -17,10 +17,11 @@ use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId, SlotId,
     SlotNo, Uid,
 };
-use sn46_types::money::{Funding, Hold};
+use sn46_types::money::{Funding, HeldTerms};
 use sn46_types::outcome::{AttemptFacts, FaultSide, Served};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, Charge, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
+use sn46_wallet::book::Hold;
 
 /// The fuzzer's bytes, read front to back. When they run out every read is zero, so any prefix
 /// of an input is an input.
@@ -156,7 +157,7 @@ pub fn provider(which: u8) -> Provider {
 }
 
 /// What a hold was made from, so the harness can forge a second copy of it (the type forbids
-/// `Clone`, but `Hold::issued_by_wallet` is public: see the findings).
+/// `Clone`; `Hold::forge_for_tests` exists only under the `test-support` feature).
 #[derive(Debug, Clone, Copy)]
 pub struct HoldMeta {
     pub request: RequestId,
@@ -171,12 +172,12 @@ impl HoldMeta {
         if self.promo { Funding::Promo } else { Funding::Cash }
     }
     pub fn forge(&self) -> Hold {
-        Hold::issued_by_wallet(
+        Hold::forge_for_tests(HeldTerms::new(
             self.request,
             caller(self.customer),
             charge(self.amount),
             card(self.card),
             self.funding(),
-        )
+        ))
     }
 }

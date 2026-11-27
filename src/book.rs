@@ -34,8 +34,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
-use sn46_types::money::{Funding, Hold, HoldOutcome, Lease, Settled};
-use sn46_types::outcome::Settlement;
+use sn46_types::money::{Funding, HeldTerms, Lease, Settled};
+use sn46_types::outcome::{AttemptFacts, Served, Settlement};
 use sn46_types::request::Caller;
 use sn46_types::units::{Charge, RateCard};
 
@@ -298,6 +298,51 @@ pub enum HoldRefusal {
     TooManyHolds,
 }
 
+/// Money set aside for one request. Not `Clone`, and issued only by [`LeaseBook::hold`]: the only
+/// things to do with it are [`Hold::settle`] (then [`LeaseBook::settle`]) or
+/// [`LeaseBook::release`], both by value, so a hold cannot be settled twice, settled and released,
+/// or settled without having been taken (wallet T2, C17).
+#[must_use = "settle or release a hold, or the money stays locked until the sweeper runs"]
+#[derive(Debug)]
+pub struct Hold(HeldTerms);
+
+impl Hold {
+    const fn issue(terms: HeldTerms) -> Self {
+        Self(terms)
+    }
+
+    /// A hold the book never issued, for tests of what the book does with one. Only with the
+    /// `test-support` feature, which no service build enables.
+    #[cfg(feature = "test-support")]
+    pub const fn forge_for_tests(terms: HeldTerms) -> Self {
+        Self(terms)
+    }
+
+    pub const fn terms(&self) -> &HeldTerms {
+        &self.0
+    }
+    pub const fn request(&self) -> RequestId {
+        self.0.request()
+    }
+    pub const fn caller(&self) -> Caller {
+        self.0.caller()
+    }
+    pub const fn amount(&self) -> Charge {
+        self.0.amount()
+    }
+    pub const fn rate(&self) -> &RateCard {
+        self.0.rate()
+    }
+    pub const fn funding(&self) -> Funding {
+        self.0.funding()
+    }
+
+    /// The request produced output: consume the hold into the settlement that closes it.
+    pub fn settle(self, attempt: AttemptFacts, served: Served) -> Settlement {
+        Settlement::new(self.0, attempt, served)
+    }
+}
+
 /// What `hold` answered.
 #[derive(Debug)]
 pub enum Admission {
@@ -307,17 +352,6 @@ pub enum Admission {
         available: Charge,
     },
     Refused(HoldRefusal),
-}
-
-impl Admission {
-    /// As `sn46-types` words it. A refusal has no place there, so it is the error.
-    pub fn into_outcome(self) -> Result<HoldOutcome, HoldRefusal> {
-        match self {
-            Self::Held(hold) => Ok(HoldOutcome::Held(hold)),
-            Self::Insufficient { available } => Ok(HoldOutcome::Insufficient { available }),
-            Self::Refused(why) => Err(why),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,18 +654,18 @@ impl LeaseBook {
         self.counters.holds_issued = self.counters.holds_issued.saturating_add(1);
         self.refresh_dirty(customer);
         self.debug_check_customer(customer);
-        Admission::Held(Hold::issued_by_wallet(
+        Admission::Held(Hold::issue(HeldTerms::new(
             ask.request,
             ask.caller,
             ask.amount,
             ask.rate,
             ask.funding,
-        ))
+        )))
     }
 
     /// The open hold this value stands for, removed from the book, if there is one. A hold whose
     /// customer or amount differs from the book's is not ours (rule R3).
-    fn take_entry(&mut self, hold: &Hold) -> Option<HoldEntry> {
+    fn take_entry(&mut self, hold: &HeldTerms) -> Option<HoldEntry> {
         let entry = self.holds.get(&hold.request())?;
         if entry.customer != hold.caller().customer || entry.units != units_of(hold.amount()) {
             return None;
@@ -642,10 +676,10 @@ impl LeaseBook {
     /// Close a request that produced output. Always succeeds (rule R8).
     pub fn settle(&mut self, settlement: Settlement, now: UnixMillis) -> SettleOutcome {
         let now = self.tick(now);
-        let customer = settlement.hold().caller().customer;
+        let customer = settlement.terms().caller().customer;
         let computed = settlement.compute();
         let charged = units_of(computed.charged);
-        let (parts, path) = if let Some(entry) = self.take_entry(settlement.hold()) {
+        let (parts, path) = if let Some(entry) = self.take_entry(settlement.terms()) {
             let parts = match self.accounts.get_mut(&customer) {
                 Some(account) => account.close(&entry, charged),
                 None => {
@@ -715,7 +749,7 @@ impl LeaseBook {
     /// Close a request that produced no output: all of its hold is free again.
     pub fn release(&mut self, hold: Hold) -> Released {
         let customer = hold.caller().customer;
-        let Some(entry) = self.take_entry(&hold) else {
+        let Some(entry) = self.take_entry(hold.terms()) else {
             self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
             return Released::Unknown;
         };
@@ -954,7 +988,7 @@ fn settle_record(
     router: RouterInstance,
     now: u64,
 ) -> Option<SettlementRecord> {
-    let hold = settlement.hold();
+    let hold = settlement.terms();
     let facts = settlement.attempt();
     computed.debug_check(hold.amount());
     SettlementRecord::new(SettlementFields {
