@@ -165,6 +165,8 @@ pub struct HoldMeta {
     pub amount: u64,
     pub card: u8,
     pub promo: bool,
+    /// The book's issue number for the hold; 0 for one it never issued.
+    pub issue: u64,
 }
 
 impl HoldMeta {
@@ -172,12 +174,15 @@ impl HoldMeta {
         if self.promo { Funding::Promo } else { Funding::Cash }
     }
     pub fn forge(&self) -> Hold {
-        Hold::forge_for_tests(HeldTerms::new(
-            self.request,
-            caller(self.customer),
-            charge(self.amount),
-            card(self.card),
-            self.funding(),
-        ))
+        Hold::forge_for_tests(
+            HeldTerms::new(
+                self.request,
+                caller(self.customer),
+                charge(self.amount),
+                card(self.card),
+                self.funding(),
+            )
+            .issued(self.issue),
+        )
     }
 }

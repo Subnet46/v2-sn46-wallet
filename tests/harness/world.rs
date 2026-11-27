@@ -382,6 +382,7 @@ impl World {
             amount: Self::hold_amount(b),
             card: b.u8(),
             promo: b.flag(),
+            issue: 0,
         };
         let now = self.now();
         let router = &mut self.routers[r];
@@ -403,6 +404,7 @@ impl World {
         match router.book.hold(ask) {
             Admission::Held(hold) => {
                 self.stats.holds += 1;
+                let meta = HoldMeta { issue: hold.terms().issue(), ..meta };
                 router.open.push((hold, meta));
             }
             Admission::Insufficient { available } => {

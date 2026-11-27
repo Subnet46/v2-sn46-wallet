@@ -122,6 +122,7 @@ impl MAccount {
 
 #[derive(Debug, Clone)]
 struct MHold {
+    issue: u64,
     customer: u64,
     amount: u64,
     opened: u64,
@@ -137,7 +138,8 @@ enum MGrant {
 
 #[derive(Debug, PartialEq, Eq)]
 enum MHoldAnswer {
-    Held,
+    /// With the issue number the book must have given the hold.
+    Held(u64),
     Insufficient(u64),
     Refused(HoldRefusal),
 }
@@ -149,6 +151,8 @@ struct Model {
     recent: VecDeque<(RequestId, Settled)>,
     /// The id the next lease call gets.
     next_call: u64,
+    /// The issue number of the last hold admitted.
+    issued: u64,
     now: u64,
 }
 
@@ -284,14 +288,22 @@ impl Model {
                 }
             }
         }
-        let hold = MHold { customer: meta.customer, amount: meta.amount, opened: now, parts };
+        self.issued += 1;
+        let hold = MHold {
+            issue: self.issued,
+            customer: meta.customer,
+            amount: meta.amount,
+            opened: now,
+            parts,
+        };
         self.holds.insert(meta.request, hold);
-        MHoldAnswer::Held
+        MHoldAnswer::Held(self.issued)
     }
 
     fn matching(&mut self, meta: &HoldMeta) -> Option<MHold> {
         let hold = self.holds.get(&meta.request)?;
-        if hold.customer != meta.customer || hold.amount != meta.amount {
+        if hold.issue != meta.issue || hold.customer != meta.customer || hold.amount != meta.amount
+        {
             return None;
         }
         self.holds.remove(&meta.request)
@@ -595,6 +607,7 @@ impl Run {
             amount: b.amount(),
             card: b.u8(),
             promo: b.flag(),
+            issue: 0,
         };
         let got = self.book.hold(HoldRequest {
             request: meta.request,
@@ -607,7 +620,9 @@ impl Run {
         let want = self.model.hold(&meta, self.now);
         match got {
             Admission::Held(hold) => {
-                assert_eq!(want, MHoldAnswer::Held);
+                let MHoldAnswer::Held(issue) = want else { panic!("model refused: {want:?}") };
+                assert_eq!(hold.terms().issue(), issue);
+                let meta = HoldMeta { issue, ..meta };
                 assert_eq!(hold.request(), meta.request);
                 assert_eq!(hold.amount(), charge(meta.amount));
                 self.open.push((hold, meta));
@@ -639,6 +654,7 @@ impl Run {
                     amount: b.amount(),
                     card: b.u8(),
                     promo: b.flag(),
+                    issue: 0,
                 };
                 Some((meta.forge(), meta))
             }
@@ -781,6 +797,7 @@ pub fn run(data: &[u8]) {
             holds: BTreeMap::new(),
             recent: VecDeque::new(),
             next_call: 1,
+            issued: 0,
             now: 0,
         },
         eye: LedgerEye::default(),

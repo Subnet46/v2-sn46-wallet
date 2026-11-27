@@ -166,6 +166,8 @@ const NO_PART: Part = Part { token: 0, units: 0 };
 
 #[derive(Debug, Clone, Copy)]
 struct HoldEntry {
+    /// The hold's issue number: a second hold for the same request id has another (G4).
+    issue: u64,
     customer: CustomerId,
     units: u64,
     /// When it was taken. A hold of nothing has no lease whose expiry could reap it (R6), so
@@ -473,6 +475,8 @@ pub struct LeaseBook {
     /// unasked one with no memory of past calls; the router starts them where no earlier boot's
     /// can be (P0 §4).
     next_call: u64,
+    /// The issue number the next hold gets. Starts at 1: 0 means never issued.
+    next_issue: u64,
     /// Customers with something for `take_returns`.
     dirty: BTreeSet<CustomerId>,
     now_millis: u64,
@@ -493,6 +497,7 @@ impl LeaseBook {
             recent: BTreeMap::new(),
             recent_order: VecDeque::new(),
             next_call: first_call,
+            next_issue: 1,
             dirty: BTreeSet::new(),
             now_millis: 0,
             counters: Counters::default(),
@@ -650,24 +655,25 @@ impl LeaseBook {
             account.demand.admitted(&sizing, units, now);
             parts
         };
-        self.holds.insert(ask.request, HoldEntry { customer, units, opened_millis: now, parts });
+        let issue = self.next_issue;
+        self.next_issue = self.next_issue.saturating_add(1);
+        let entry = HoldEntry { issue, customer, units, opened_millis: now, parts };
+        self.holds.insert(ask.request, entry);
         self.counters.holds_issued = self.counters.holds_issued.saturating_add(1);
         self.refresh_dirty(customer);
         self.debug_check_customer(customer);
-        Admission::Held(Hold::issue(HeldTerms::new(
-            ask.request,
-            ask.caller,
-            ask.amount,
-            ask.rate,
-            ask.funding,
-        )))
+        let terms = HeldTerms::new(ask.request, ask.caller, ask.amount, ask.rate, ask.funding);
+        Admission::Held(Hold::issue(terms.issued(issue)))
     }
 
     /// The open hold this value stands for, removed from the book, if there is one. A hold whose
     /// customer or amount differs from the book's is not ours (rule R3).
     fn take_entry(&mut self, hold: &HeldTerms) -> Option<HoldEntry> {
         let entry = self.holds.get(&hold.request())?;
-        if entry.customer != hold.caller().customer || entry.units != units_of(hold.amount()) {
+        let same = entry.issue == hold.issue()
+            && entry.customer == hold.caller().customer
+            && entry.units == units_of(hold.amount());
+        if !same {
             return None;
         }
         self.holds.remove(&hold.request())
@@ -712,7 +718,8 @@ impl LeaseBook {
     ) -> ([LeasePart; PARTS_MAX], SettlePath) {
         let taken = match self.accounts.get_mut(&customer) {
             Some(account) if charged > 0 => account.take(charged).map(|parts| {
-                let entry = HoldEntry { customer, units: charged, opened_millis: 0, parts };
+                let entry =
+                    HoldEntry { issue: 0, customer, units: charged, opened_millis: 0, parts };
                 account.close(&entry, charged)
             }),
             _ => None,
@@ -744,6 +751,24 @@ impl LeaseBook {
         }
         debug_assert_eq!(self.recent.len(), self.recent_order.len());
         debug_assert!(self.recent.len() <= max);
+    }
+
+    /// Close the open hold of a request whose hold answer never reached it (the call timed out,
+    /// O9; G3): all of it is free again. A hold value that arrives later is then unknown here.
+    pub fn abandon(&mut self, request: RequestId) -> Released {
+        let Some(entry) = self.holds.remove(&request) else {
+            self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
+            return Released::Unknown;
+        };
+        let customer = entry.customer;
+        if let Some(account) = self.accounts.get_mut(&customer) {
+            let parts = account.close(&entry, 0);
+            debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "abandoning charges nothing");
+        }
+        self.counters.holds_released = self.counters.holds_released.saturating_add(1);
+        self.refresh_dirty(customer);
+        self.debug_check_customer(customer);
+        Released::Freed
     }
 
     /// Close a request that produced no output: all of its hold is free again.

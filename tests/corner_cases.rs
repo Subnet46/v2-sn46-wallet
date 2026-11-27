@@ -97,7 +97,7 @@ fn held(book: &mut LeaseBook, id: u128, customer: u64, amount: u64, now: u64) ->
 }
 
 fn forged(id: u128, customer: u64, amount: u64) -> Hold {
-    HoldMeta { request: request(id), customer, amount, card: 0, promo: false }.forge()
+    HoldMeta { request: request(id), customer, amount, card: 0, promo: false, issue: 0 }.forge()
 }
 
 /// A completed answer priced at exactly `price` units on card 0 (2 per prompt token, 3 per
@@ -1312,4 +1312,24 @@ fn an_unanswered_call_is_retired_and_its_late_grant_takes_nothing() {
         Granted::Refused { reason: GrantRefusal::RepeatedCall, give_back: None }
     );
     assert_eq!(available(&book, 1), 0, "the late grant took nothing");
+}
+
+#[test]
+fn an_abandoned_hold_call_frees_the_money_and_its_late_hold_cannot_free_the_next_one() {
+    // G3, G4: the hold answer never reached the request (its call timed out), so the router
+    // abandons the request's hold by id; the request is held again; then the first hold value
+    // turns up after all. It is a stray: it must not free the second hold.
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let _ = grant(&mut book, lease(1, 1, 100, 60_000), ms(0));
+    let late = held(&mut book, 7, 1, 10, 0);
+    assert_eq!(book.abandon(request(7)), Released::Freed);
+    assert_eq!(book.holds_open(), 0);
+    assert_eq!(book.abandon(request(7)), Released::Unknown, "abandoned once");
+    let again = held(&mut book, 7, 1, 10, 0);
+    assert_ne!(late.terms().issue(), again.terms().issue());
+    assert_eq!(book.release(late), Released::Unknown, "the stray is not the open hold");
+    assert_eq!(book.holds_open(), 1);
+    assert_eq!(book.release(again), Released::Freed);
+    assert_eq!(available(&book, 1), 100);
+    book.debug_check();
 }
