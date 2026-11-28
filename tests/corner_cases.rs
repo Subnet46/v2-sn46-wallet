@@ -1330,7 +1330,7 @@ fn replay_artifact() {
 }
 
 #[test]
-fn an_unanswered_call_is_retired_and_its_late_grant_takes_nothing() {
+fn an_unanswered_call_is_retired_and_its_late_grant_goes_back_whole() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let customer = CustomerId::new(1);
     let call = book.ask(Pot::cash(customer), UnixMillis::new(0)).unwrap();
@@ -1339,12 +1339,40 @@ fn an_unanswered_call_is_retired_and_its_late_grant_takes_nothing() {
     let done = book.expire(ms(1_000_000));
     assert_eq!(done.calls_retired, 1, "retired after the call timeout");
     assert_eq!(done.accounts_pruned, 1, "and the account can go");
+    // The ledger made the lease after all: it takes nothing here and its money goes back whole,
+    // or it would sit at the ledger, leased to this router, until its lifetime ran out.
     let late = Lease { call_id: call, ..lease(1, 1, 100, 60_000) };
+    let Granted::Refused { reason: GrantRefusal::RetiredCall, give_back: Some(back) } =
+        book.grant(late, ms(1_000_001))
+    else {
+        panic!("the first answer to a retired call goes back")
+    };
+    let f = back.fields();
+    assert_eq!((f.customer, f.token, f.amount.units().get(), f.last), (customer, 1, 100, true));
+    assert_eq!(available(&book, 1), 0, "the late grant took nothing");
+    // A second delivery of the same answer is a repeat: given back once, never twice.
     assert_eq!(
-        book.grant(late, ms(1_000_001)),
+        book.grant(late, ms(1_000_002)),
         Granted::Refused { reason: GrantRefusal::RepeatedCall, give_back: None }
     );
-    assert_eq!(available(&book, 1), 0, "the late grant took nothing");
+}
+
+#[test]
+fn give_back_retires_the_open_call_so_its_lease_goes_straight_back() {
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let pot = Pot::cash(CustomerId::new(1));
+    let _ = grant(&mut book, lease(1, 1, 100, 60_000), ms(0));
+    let call = book.ask(pot, ms(0)).unwrap();
+    assert_eq!(book.give_back(pot).units().get(), 100);
+    // The grant the open call brings must not start admitting again for a customer given back.
+    let late = Lease { call_id: call, ..lease(1, 2, 50, 60_000) };
+    let got = book.grant(late, ms(1));
+    let Granted::Refused { reason: GrantRefusal::RetiredCall, give_back: Some(back) } = got else {
+        panic!("a lease for a given-back customer goes straight back, got {got:?}")
+    };
+    assert_eq!((back.fields().token, back.fields().amount.units().get()), (2, 50));
+    assert_eq!(available(&book, 1), 0);
+    book.debug_check();
 }
 
 #[test]

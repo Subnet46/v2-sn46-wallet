@@ -50,6 +50,12 @@ pub const ACTIVE_LEASES_MAX: usize = PARTS_MAX;
 /// Leases one customer may have in the book at all, draining ones included.
 pub const LEASES_PER_CUSTOMER_MAX: usize = 16;
 
+/// Lease calls retired unanswered that the book remembers, so a grant that still turns up for
+/// one is given back whole instead of stranding its money at the ledger. Beyond this many the
+/// oldest is forgotten: a grant for it is refused as a repeat, and the ledger's sweeper takes the
+/// lease back when its lifetime ends.
+pub const RETIRED_CALLS_MAX: usize = 4_096;
+
 /// After the ledger granted nothing at all, the ask interval is this many times longer.
 const EMPTY_WAIT_FACTOR: u64 = 4;
 
@@ -385,10 +391,13 @@ pub enum GrantRefusal {
     ZeroToken,
     /// R4: at or below the newest token seen. A duplicate delivery: ignore it, return nothing.
     StaleToken,
-    /// A call this book made and has already had its answer for, or retired unanswered: a
-    /// repeated or late delivery. Nothing is taken and nothing is returned; the first delivery
-    /// was the real one (O4).
+    /// A call this book made and has already had its answer for: a repeated delivery. Nothing
+    /// is taken and nothing is returned; the first delivery was the real one (O4).
     RepeatedCall,
+    /// The answer to a call the book retired unanswered (timed out, or given back while it was
+    /// open). The ledger made the lease, so it goes back whole; a second delivery of it is a
+    /// repeat.
+    RetiredCall,
     /// A call this book never made, or not for this customer. Nothing is taken or returned.
     UnaskedCall,
     /// Its lifetime is within the margin on arrival.
@@ -502,6 +511,9 @@ pub struct LeaseBook {
     next_call: u64,
     /// The issue number the next hold gets. Starts at 1: 0 means never issued.
     next_issue: u64,
+    /// Calls retired unanswered, and whose they were, up to `RETIRED_CALLS_MAX`, oldest first by
+    /// id (ids only rise).
+    retired_calls: BTreeMap<u64, Pot>,
     /// Customers with something for `take_returns`.
     dirty: BTreeSet<Pot>,
     now_millis: u64,
@@ -522,6 +534,7 @@ impl LeaseBook {
             holds: BTreeMap::new(),
             recent: BTreeMap::new(),
             recent_order: VecDeque::new(),
+            retired_calls: BTreeMap::new(),
             next_call: first_call,
             next_issue: 1,
             dirty: BTreeSet::new(),
@@ -578,14 +591,20 @@ impl LeaseBook {
     }
 
     /// Only the call the book is waiting on is answered, once: a replay of an earlier answer
-    /// finds no pending call however long ago it was, so returned money cannot come back.
+    /// finds no pending call however long ago it was, so returned money cannot come back. The
+    /// first answer to a retired call is told apart, so its lease can go back whole.
     fn take_call(&mut self, lease: &Lease) -> Result<(), GrantRefusal> {
         let next = self.next_call;
-        let account = self.accounts.get_mut(&Pot::of_lease(lease));
+        let pot = Pot::of_lease(lease);
+        let account = self.accounts.get_mut(&pot);
         match account {
             Some(account) if account.pending_call == Some(lease.call_id) => {
                 account.pending_call = None;
                 Ok(())
+            }
+            _ if self.retired_calls.get(&lease.call_id) == Some(&pot) => {
+                self.retired_calls.remove(&lease.call_id);
+                Err(GrantRefusal::RetiredCall)
             }
             _ if lease.call_id < next => Err(GrantRefusal::RepeatedCall),
             _ => Err(GrantRefusal::UnaskedCall),
@@ -622,7 +641,8 @@ impl LeaseBook {
             return refuse(GrantRefusal::ZeroToken, false);
         }
         if let Err(reason) = self.take_call(&lease) {
-            return refuse(reason, false);
+            let returnable = reason == GrantRefusal::RetiredCall && units_of(lease.amount) > 0;
+            return refuse(reason, returnable);
         }
         let margin = self.config.expiry_margin_millis;
         let interval = self.config.sizing.ask_interval_millis;
@@ -890,7 +910,8 @@ impl LeaseBook {
     }
 
     /// Stop using this customer's leases: what is not held goes back (collect it with
-    /// `take_returns`), holds in flight drain (rule R5). Returns the unused amount.
+    /// `take_returns`), holds in flight drain (rule R5), and a call still open is retired, so a
+    /// lease it brings goes straight back. Returns the unused amount.
     pub fn give_back(&mut self, pot: Pot) -> Charge {
         let Some(account) = self.accounts.get_mut(&pot) else {
             return Charge::ZERO;
@@ -898,6 +919,9 @@ impl LeaseBook {
         let unused = u64::try_from(account.available()).unwrap_or(u64::MAX);
         for lease in account.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
             lease.retire();
+        }
+        if let Some(call) = account.pending_call.take() {
+            remember_retired(&mut self.retired_calls, call, pot);
         }
         debug_assert_eq!(account.available(), 0, "nothing is admitted after a give-back");
         self.refresh_dirty(pot);
@@ -936,14 +960,15 @@ impl LeaseBook {
             done.leases_expired =
                 done.leases_expired.saturating_add(self.expire_customer(pot, now));
             let Some(account) = self.accounts.get_mut(&pot) else { continue };
-            // A call that was never answered is retired. A grant that turns up later for it is
-            // refused like a repeat and takes nothing: the ledger's lease for it stays with this
-            // router and comes back once its spool is replayed (sweeper), so money is stranded
-            // for a while, never doubled.
+            // A call that was never answered is retired. A grant that turns up later for it
+            // takes nothing and goes back whole (`GrantRefusal::RetiredCall`): never doubled,
+            // never stranded.
             let deadline =
                 account.pending_since_millis.saturating_add(self.config.call_timeout_millis);
-            if account.pending_call.is_some() && now >= deadline {
-                account.pending_call = None;
+            if now >= deadline
+                && let Some(call) = account.pending_call.take()
+            {
+                remember_retired(&mut self.retired_calls, call, pot);
                 done.calls_retired = done.calls_retired.saturating_add(1);
             }
             if account.active() > 0 && account.demand.idle(&sizing, now) {
@@ -1048,6 +1073,15 @@ impl LeaseBook {
         }
         taken
     }
+}
+
+/// Remember a call retired unanswered, forgetting the oldest beyond `RETIRED_CALLS_MAX`.
+fn remember_retired(retired: &mut BTreeMap<u64, Pot>, call: u64, pot: Pot) {
+    retired.insert(call, pot);
+    if retired.len() > RETIRED_CALLS_MAX {
+        retired.pop_first();
+    }
+    debug_assert!(retired.len() <= RETIRED_CALLS_MAX);
 }
 
 fn settle_record(
@@ -1169,6 +1203,8 @@ impl LeaseBook {
         }
         debug_assert_eq!(customers, self.customers_known, "customers are counted, not pots");
         debug_assert!(self.recent.len() <= self.config.settled_recent_max as usize);
+        debug_assert!(self.retired_calls.len() <= RETIRED_CALLS_MAX);
+        debug_assert!(self.retired_calls.keys().all(|&call| call < self.next_call));
         debug_assert_eq!(self.recent.len(), self.recent_order.len());
         let c = &self.counters;
         let closed =

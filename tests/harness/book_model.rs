@@ -14,7 +14,7 @@ use sn46_types::money::{Funding, Lease, Settled};
 use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     ACTIVE_LEASES_MAX, Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
-    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Pot, Released, SettlePath,
+    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Pot, RETIRED_CALLS_MAX, Released, SettlePath,
 };
 use sn46_wallet::record::{LeasePart, LeaseReturn, SettlementRecord};
 use sn46_wallet::sizing::Sizing;
@@ -174,6 +174,8 @@ struct Model {
     recent: VecDeque<(RequestId, Settled)>,
     /// The id the next lease call gets.
     next_call: u64,
+    /// Calls retired unanswered, by id, with the pot they were for: their late grant goes back.
+    retired: BTreeMap<u64, u64>,
     /// The issue number of the last hold admitted.
     issued: u64,
     now: u64,
@@ -199,8 +201,27 @@ impl Model {
         Some(self.accounts.entry(key).or_default())
     }
 
-    fn refused_call(call_id: u64, next_call: u64) -> GrantRefusal {
-        if call_id < next_call { GrantRefusal::RepeatedCall } else { GrantRefusal::UnaskedCall }
+    /// A grant for a call that is not the one awaited: the first answer to a retired call goes
+    /// back whole (when it carries money), anything else takes and returns nothing.
+    fn refused_call(&mut self, lease: &Lease) -> MGrant {
+        let key = pot_key(lease.customer.get(), lease.funding);
+        if self.retired.get(&lease.call_id) == Some(&key) {
+            self.retired.remove(&lease.call_id);
+            return MGrant::Refused(GrantRefusal::RetiredCall, lease.amount.units().get() > 0);
+        }
+        let reason = if lease.call_id < self.next_call {
+            GrantRefusal::RepeatedCall
+        } else {
+            GrantRefusal::UnaskedCall
+        };
+        MGrant::Refused(reason, false)
+    }
+
+    fn retire(&mut self, call: u64, key: u64) {
+        self.retired.insert(call, key);
+        if self.retired.len() > RETIRED_CALLS_MAX {
+            self.retired.pop_first();
+        }
     }
 
     /// The book's `ask`: the pending call, or a new one; none without room for the customer.
@@ -239,14 +260,13 @@ impl Model {
         if lease.token == 0 {
             return MGrant::Refused(GrantRefusal::ZeroToken, false);
         }
-        let next_call = self.next_call;
-        let Some(account) = self.accounts.get_mut(&pot_key(lease.customer.get(), lease.funding))
-        else {
-            return MGrant::Refused(Self::refused_call(lease.call_id, next_call), false);
-        };
-        if account.pending_call != Some(lease.call_id) {
-            return MGrant::Refused(Self::refused_call(lease.call_id, next_call), false);
+        let key = pot_key(lease.customer.get(), lease.funding);
+        let awaited =
+            self.accounts.get(&key).is_some_and(|a| a.pending_call == Some(lease.call_id));
+        if !awaited {
+            return self.refused_call(&lease);
         }
+        let account = self.accounts.get_mut(&key).unwrap();
         account.pending_call = None;
         let expires = now.saturating_add(u64::from(lease.lifetime_millis));
         if lease.token <= account.token_high {
@@ -396,6 +416,9 @@ impl Model {
         };
         let unused = u64::try_from(account.available()).unwrap_or(u64::MAX);
         account.leases.iter_mut().filter(|l| l.active).for_each(MLease::retire);
+        if let Some(call) = account.pending_call.take() {
+            self.retire(call, customer);
+        }
         unused
     }
 
@@ -407,6 +430,7 @@ impl Model {
         let (mut expired, mut idled, mut pruned, mut retired) = (0, 0, 0, 0);
         let timeout = self.config.call_timeout_millis;
         let mut overdue = Vec::new();
+        let mut retired_now = Vec::new();
         let customers: Vec<u64> = self.accounts.keys().copied().collect();
         for customer in customers {
             let account = self.accounts.get_mut(&customer).unwrap();
@@ -416,10 +440,10 @@ impl Model {
                     expired += 1;
                 }
             }
-            if account.pending_call.is_some()
-                && now >= account.pending_since.saturating_add(timeout)
+            if now >= account.pending_since.saturating_add(timeout)
+                && let Some(call) = account.pending_call.take()
             {
-                account.pending_call = None;
+                retired_now.push((call, customer));
                 retired += 1;
             }
             if account.leases.iter().any(|l| l.active) && account.idle(idle_millis, now) {
@@ -439,6 +463,9 @@ impl Model {
                 self.accounts.remove(&customer);
                 pruned += 1;
             }
+        }
+        for (call, key) in retired_now {
+            self.retire(call, key);
         }
         let doomed: Vec<RequestId> = self
             .holds
@@ -831,6 +858,7 @@ pub fn run(data: &[u8]) {
             holds: BTreeMap::new(),
             recent: VecDeque::new(),
             next_call: 1,
+            retired: BTreeMap::new(),
             issued: 0,
             now: 0,
         },
