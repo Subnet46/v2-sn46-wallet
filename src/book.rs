@@ -967,9 +967,14 @@ impl LeaseBook {
         }
         let want = sizing::want(&sizing, &account.demand, account.available(), now)?;
         debug_assert!(want > 0, "asking for nothing is not asking");
-        account.wanted = want;
-        // Still waiting: ask again under the same id, so the ledger answers with the grant it may
-        // already have made (O4). Otherwise a new call.
+        // Still waiting: ask again under the same id AND the same amount, so the ledger answers
+        // with the grant it may already have made (O4), and a full grant of the first amount is
+        // not taken for a short one (Codex pass 6). Otherwise a new call for what is wanted now.
+        // A call opened by `ask` asked for nothing in particular: it takes this amount.
+        if account.pending_call.is_none() || account.wanted == 0 {
+            account.wanted = want;
+        }
+        let want = account.wanted;
         let call_id = account.open_call(&mut self.next_call, now);
         Some(LeaseAsk { amount: charge_of(want), call_id })
     }

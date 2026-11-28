@@ -682,6 +682,26 @@ fn a_call_waits_for_its_answer_and_is_asked_again_under_the_same_id() {
 }
 
 #[test]
+fn a_retry_asks_for_what_the_first_ask_did_so_its_full_grant_is_not_short() {
+    // More demand while the call is out must not change what the call asked for: the ledger
+    // answers the id with the grant it made for the first amount (Codex pass 6).
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
+    let customer = CustomerId::new(1);
+    assert!(matches!(book.hold(ask(1, 1, 50, 0)), Admission::Insufficient { .. }));
+    let first = book.want_more(Pot::cash(customer), ms(0)).unwrap();
+    assert!(matches!(book.hold(ask(2, 1, 5_000, 1)), Admission::Insufficient { .. }));
+    let retry = book.want_more(Pot::cash(customer), ms(2)).unwrap();
+    assert_eq!(retry, first, "the same call, the same amount");
+    let granted =
+        Lease { call_id: first.call_id, ..lease(1, 1, first.amount.units().get(), 60_000) };
+    assert_eq!(book.grant(granted, ms(3)), Granted::Accepted);
+    // A full grant: the next need is asked for at once, no wait.
+    assert!(matches!(book.hold(ask(3, 1, 1_000_000, 4)), Admission::Insufficient { .. }));
+    assert!(book.want_more(Pot::cash(customer), ms(4)).is_some(), "a full grant starts no wait");
+    book.debug_check();
+}
+
+#[test]
 fn want_more_waits_after_a_short_grant_and_longer_after_an_empty_one() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
     let customer = CustomerId::new(1);
