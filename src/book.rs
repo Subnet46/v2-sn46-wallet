@@ -283,10 +283,20 @@ impl Account {
 
     /// Close a hold: charge `charged` to its leases, oldest first, and free the rest.
     fn close(&mut self, entry: &HoldEntry, charged: u64) -> [LeasePart; PARTS_MAX] {
-        debug_assert!(charged <= entry.units, "never charge more than was held");
+        self.close_parts(&entry.parts, entry.units, charged)
+    }
+
+    /// Close the shares `parts` (of `units` in all) of a hold.
+    fn close_parts(
+        &mut self,
+        parts: &[Part; ACTIVE_LEASES_MAX],
+        units: u64,
+        charged: u64,
+    ) -> [LeasePart; PARTS_MAX] {
+        debug_assert!(charged <= units, "never charge more than was held");
         let mut out = [LeasePart::NONE; PARTS_MAX];
         let mut remaining = charged;
-        for (part, slot) in entry.parts.iter().zip(out.iter_mut()) {
+        for (part, slot) in parts.iter().zip(out.iter_mut()) {
             if part.token == 0 {
                 continue;
             }
@@ -305,9 +315,131 @@ impl Account {
             }
             lease.debug_check();
         }
-        debug_assert!(remaining == 0 || entry.parts == [NO_PART; ACTIVE_LEASES_MAX]);
+        debug_assert!(remaining == 0 || *parts == [NO_PART; ACTIVE_LEASES_MAX]);
         out
     }
+
+    /// Take a lease that answers this account's call: R4, the short-grant wait, R5's margin and
+    /// the lease limits. A refusal says whether the lease must go back whole.
+    fn admit(
+        &mut self,
+        lease: Lease,
+        now: u64,
+        config: &BookConfig,
+    ) -> Result<Granted, (GrantRefusal, bool)> {
+        if lease.token <= self.token_high {
+            return Err((GrantRefusal::StaleToken, false));
+        }
+        let expires_at_millis = now.saturating_add(u64::from(lease.lifetime_millis));
+        self.token_high = lease.token;
+        self.expires_high = self.expires_high.max(expires_at_millis);
+        let amount = units_of(lease.amount);
+        if amount < self.wanted {
+            // The ledger gave less than was asked: the balance is running out. Do not ask
+            // again at once; after a grant of nothing, wait four times as long.
+            let interval = config.sizing.ask_interval_millis;
+            let wait =
+                if amount == 0 { interval.saturating_mul(EMPTY_WAIT_FACTOR) } else { interval };
+            self.quiet_until_millis = now.saturating_add(wait);
+        }
+        self.wanted = 0;
+        if amount == 0 {
+            return Ok(Granted::Empty);
+        }
+        if expires_at_millis <= now.saturating_add(config.expiry_margin_millis) {
+            return Err((GrantRefusal::AlreadyExpired, true));
+        }
+        if self.leases.len() >= LEASES_PER_CUSTOMER_MAX {
+            return Err((GrantRefusal::TooManyLeases, true));
+        }
+        if self.active() >= ACTIVE_LEASES_MAX {
+            // A third active lease: the oldest gives up its remainder (a hold spans two).
+            if let Some(oldest) = self.leases.iter_mut().find(|l| l.phase == Phase::Active) {
+                oldest.retire();
+            }
+        }
+        debug_assert!(self.leases.last().is_none_or(|l| l.lease.token < lease.token));
+        self.leases.push(LeaseState {
+            lease,
+            expires_at_millis,
+            phase: Phase::Active,
+            available: amount,
+            held: 0,
+            charged: 0,
+            returning: 0,
+            returned: 0,
+        });
+        self.retire_exhausted();
+        Ok(Granted::Accepted)
+    }
+
+    /// The call a grant must answer: the open one, or a new one with the next id.
+    fn open_call(&mut self, next_call: &mut u64, now: u64) -> u64 {
+        if let Some(pending) = self.pending_call {
+            return pending;
+        }
+        let call_id = *next_call;
+        *next_call = next_call.saturating_add(1);
+        self.pending_call = Some(call_id);
+        self.pending_since_millis = now;
+        call_id
+    }
+
+    /// R5 for this account: active leases past their time stop admitting. How many did.
+    fn expire_leases(&mut self, now: u64, margin: u64) -> u32 {
+        let mut expired = 0u32;
+        for lease in self.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
+            if lease.expires_at_millis <= now.saturating_add(margin) {
+                lease.retire();
+                expired = expired.saturating_add(1);
+            }
+        }
+        expired
+    }
+
+    /// One account's part of `LeaseBook::expire`. True when the account can be forgotten.
+    fn sweep(
+        &mut self,
+        at: &Sweep<'_>,
+        retired: &mut BTreeMap<u64, Pot>,
+        overdue: &mut BTreeSet<(Pot, u64)>,
+        done: &mut Expired,
+    ) -> bool {
+        let (now, config) = (at.now, at.config);
+        let expired = self.expire_leases(now, config.expiry_margin_millis);
+        done.leases_expired = done.leases_expired.saturating_add(expired);
+        // A call that was never answered is retired. A grant that turns up later for it takes
+        // nothing and goes back whole (`GrantRefusal::RetiredCall`): never doubled, never
+        // stranded.
+        let deadline = self.pending_since_millis.saturating_add(config.call_timeout_millis);
+        if now >= deadline
+            && let Some(call) = self.pending_call.take()
+        {
+            remember_retired(retired, call, at.pot);
+            done.calls_retired = done.calls_retired.saturating_add(1);
+        }
+        if self.active() > 0 && self.demand.idle(&config.sizing, now) {
+            self.leases.iter_mut().filter(|l| l.phase == Phase::Active).for_each(|l| l.retire());
+            done.customers_idled = done.customers_idled.saturating_add(1);
+        }
+        for lease in self.leases.iter().filter(|l| l.held > 0) {
+            let deadline = lease.expires_at_millis.saturating_add(config.drain_millis_max);
+            if lease.phase == Phase::Draining && now >= deadline {
+                overdue.insert((at.pot, lease.lease.token));
+            }
+        }
+        self.leases.is_empty()
+            && self.pending_call.is_none()
+            && self.demand.idle(&config.sizing, now)
+            && now > self.expires_high.saturating_add(config.expiry_margin_millis)
+    }
+}
+
+/// Where and when one account is swept.
+struct Sweep<'a> {
+    pot: Pot,
+    now: u64,
+    config: &'a BookConfig,
 }
 
 /// A request to set money aside. Named fields: the amount and the time are both numbers.
@@ -644,55 +776,16 @@ impl LeaseBook {
             let returnable = reason == GrantRefusal::RetiredCall && units_of(lease.amount) > 0;
             return refuse(reason, returnable);
         }
-        let margin = self.config.expiry_margin_millis;
-        let interval = self.config.sizing.ask_interval_millis;
+        let config = self.config;
         let Some(account) = self.accounts.get_mut(&Pot::of_lease(&lease)) else {
             // `take_call` found the account: it has a pending call, so it is never pruned.
             debug_assert!(false, "an awaited call has an account");
             return refuse(GrantRefusal::UnaskedCall, false);
         };
-        if lease.token <= account.token_high {
-            return refuse(GrantRefusal::StaleToken, false);
+        match account.admit(lease, now, &config) {
+            Ok(granted) => granted,
+            Err((reason, returnable)) => refuse(reason, returnable),
         }
-        let expires_at_millis = now.saturating_add(u64::from(lease.lifetime_millis));
-        account.token_high = lease.token;
-        account.expires_high = account.expires_high.max(expires_at_millis);
-        if units_of(lease.amount) < account.wanted {
-            // The ledger gave less than was asked: the balance is running out. Do not ask
-            // again at once; after a grant of nothing, wait four times as long.
-            let empty = units_of(lease.amount) == 0;
-            let wait = if empty { interval.saturating_mul(EMPTY_WAIT_FACTOR) } else { interval };
-            account.quiet_until_millis = now.saturating_add(wait);
-        }
-        account.wanted = 0;
-        if units_of(lease.amount) == 0 {
-            return Granted::Empty;
-        }
-        if expires_at_millis <= now.saturating_add(margin) {
-            return refuse(GrantRefusal::AlreadyExpired, true);
-        }
-        if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
-            return refuse(GrantRefusal::TooManyLeases, true);
-        }
-        if account.active() >= ACTIVE_LEASES_MAX {
-            // A third active lease: the oldest gives up its remainder (a hold spans two).
-            if let Some(oldest) = account.leases.iter_mut().find(|l| l.phase == Phase::Active) {
-                oldest.retire();
-            }
-        }
-        debug_assert!(account.leases.last().is_none_or(|l| l.lease.token < lease.token));
-        account.leases.push(LeaseState {
-            lease,
-            expires_at_millis,
-            phase: Phase::Active,
-            available: units_of(lease.amount),
-            held: 0,
-            charged: 0,
-            returning: 0,
-            returned: 0,
-        });
-        account.retire_exhausted();
-        Granted::Accepted
     }
 
     /// Set money aside for one request. Never overdraws: the money comes out of leases the
@@ -782,10 +875,9 @@ impl LeaseBook {
     /// R8: charge an active lease when one covers it, else leave it to the ledger.
     fn settle_orphan(&mut self, pot: Pot, charged: u64) -> ([LeasePart; PARTS_MAX], SettlePath) {
         let taken = match self.accounts.get_mut(&pot) {
-            Some(account) if charged > 0 => account.take(charged).map(|parts| {
-                let entry = HoldEntry { issue: 0, pot, units: charged, opened_millis: 0, parts };
-                account.close(&entry, charged)
-            }),
+            Some(account) if charged > 0 => {
+                account.take(charged).map(|parts| account.close_parts(&parts, charged, charged))
+            }
             _ => None,
         };
         let leased = taken.is_some();
@@ -820,36 +912,35 @@ impl LeaseBook {
     /// Close the open hold of a request whose hold answer never reached it (the call timed out,
     /// O9; G3): all of it is free again. A hold value that arrives later is then unknown here.
     pub fn abandon(&mut self, request: RequestId) -> Released {
-        let Some(entry) = self.holds.remove(&request) else {
-            self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
-            return Released::Unknown;
-        };
-        let pot = entry.pot;
-        if let Some(account) = self.accounts.get_mut(&pot) {
-            let parts = account.close(&entry, 0);
-            debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "abandoning charges nothing");
-        }
-        self.counters.holds_released = self.counters.holds_released.saturating_add(1);
-        self.refresh_dirty(pot);
-        self.debug_check_customer(pot);
-        Released::Freed
+        let entry = self.holds.remove(&request);
+        self.close_released(entry)
     }
 
     /// Close a request that produced no output: all of its hold is free again.
     pub fn release(&mut self, hold: Hold) -> Released {
-        let pot = Pot::of_terms(hold.terms());
-        let Some(entry) = self.take_entry(hold.terms()) else {
+        let entry = self.take_entry(hold.terms());
+        self.close_released(entry)
+    }
+
+    /// A release or an abandon: the hold, already out of the book, is freed whole.
+    fn close_released(&mut self, entry: Option<HoldEntry>) -> Released {
+        let Some(entry) = entry else {
             self.counters.releases_unknown = self.counters.releases_unknown.saturating_add(1);
             return Released::Unknown;
         };
-        if let Some(account) = self.accounts.get_mut(&pot) {
-            let parts = account.close(&entry, 0);
-            debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "a release charges nothing");
-        }
+        self.free_entry(&entry);
         self.counters.holds_released = self.counters.holds_released.saturating_add(1);
-        self.refresh_dirty(pot);
-        self.debug_check_customer(pot);
+        self.debug_check_customer(entry.pot);
         Released::Freed
+    }
+
+    /// Give a closed hold's money back to its leases, charging nothing.
+    fn free_entry(&mut self, entry: &HoldEntry) {
+        if let Some(account) = self.accounts.get_mut(&entry.pot) {
+            let parts = account.close(entry, 0);
+            debug_assert_eq!(parts, [LeasePart::NONE; PARTS_MAX], "freeing charges nothing");
+        }
+        self.refresh_dirty(entry.pot);
     }
 
     /// How much more to ask the ledger for, or `None`. See [`sizing::want`]. The book remembers
@@ -879,16 +970,7 @@ impl LeaseBook {
         account.wanted = want;
         // Still waiting: ask again under the same id, so the ledger answers with the grant it may
         // already have made (O4). Otherwise a new call.
-        let call_id = match account.pending_call {
-            Some(pending) => pending,
-            None => {
-                let call_id = self.next_call;
-                self.next_call = self.next_call.saturating_add(1);
-                account.pending_call = Some(call_id);
-                account.pending_since_millis = now;
-                call_id
-            }
-        };
+        let call_id = account.open_call(&mut self.next_call, now);
         Some(LeaseAsk { amount: charge_of(want), call_id })
     }
 
@@ -898,15 +980,10 @@ impl LeaseBook {
     /// opened after a quiet spell is not retired at once.
     pub fn ask(&mut self, pot: Pot, now: UnixMillis) -> Option<u64> {
         let now = self.tick(now);
-        let next = self.next_call;
-        let account = self.account_or_new(pot)?;
-        if let Some(call_id) = account.pending_call {
-            return Some(call_id);
-        }
-        account.pending_call = Some(next);
-        account.pending_since_millis = now;
-        self.next_call = next.saturating_add(1);
-        Some(next)
+        let mut next_call = self.next_call;
+        let call_id = self.account_or_new(pot)?.open_call(&mut next_call, now);
+        self.next_call = next_call;
+        Some(call_id)
     }
 
     /// Stop using this customer's leases: what is not held goes back (collect it with
@@ -935,64 +1012,37 @@ impl LeaseBook {
         let Some(account) = self.accounts.get_mut(&pot) else {
             return 0;
         };
-        let mut expired = 0u32;
-        for lease in account.leases.iter_mut().filter(|l| l.phase == Phase::Active) {
-            if lease.expires_at_millis <= now.saturating_add(margin) {
-                lease.retire();
-                expired = expired.saturating_add(1);
-            }
-        }
+        let expired = account.expire_leases(now, margin);
         if expired > 0 {
             self.refresh_dirty(pot);
         }
         expired
     }
 
-    /// The periodic sweep: expire leases (R5), return the leases of idle customers, reap holds
-    /// that outlived their lease (R6), forget customers with nothing left.
+    /// The periodic sweep: expire leases (R5), retire calls left unanswered, return the leases
+    /// of idle customers, reap holds that outlived their lease (R6), forget customers with
+    /// nothing left. Linear in accounts and open holds.
     pub fn expire(&mut self, now: UnixMillis) -> Expired {
         let now = self.tick(now);
+        let config = self.config;
         let mut done = Expired::default();
-        let sizing = self.config.sizing;
-        let pots: Vec<Pot> = self.accounts.keys().copied().collect();
-        let mut overdue: Vec<(Pot, u64)> = Vec::new();
-        for pot in pots {
-            done.leases_expired =
-                done.leases_expired.saturating_add(self.expire_customer(pot, now));
-            let Some(account) = self.accounts.get_mut(&pot) else { continue };
-            // A call that was never answered is retired. A grant that turns up later for it
-            // takes nothing and goes back whole (`GrantRefusal::RetiredCall`): never doubled,
-            // never stranded.
-            let deadline =
-                account.pending_since_millis.saturating_add(self.config.call_timeout_millis);
-            if now >= deadline
-                && let Some(call) = account.pending_call.take()
-            {
-                remember_retired(&mut self.retired_calls, call, pot);
-                done.calls_retired = done.calls_retired.saturating_add(1);
+        let mut overdue: BTreeSet<(Pot, u64)> = BTreeSet::new();
+        let mut forgettable: Vec<Pot> = Vec::new();
+        for (&pot, account) in &mut self.accounts {
+            let sweep = Sweep { pot, now, config: &config };
+            if account.sweep(&sweep, &mut self.retired_calls, &mut overdue, &mut done) {
+                forgettable.push(pot);
             }
-            if account.active() > 0 && account.demand.idle(&sizing, now) {
-                account.leases.iter_mut().filter(|l| l.phase == Phase::Active).for_each(|l| {
-                    l.retire();
-                });
-                done.customers_idled = done.customers_idled.saturating_add(1);
+            if account.pending() {
+                self.dirty.insert(pot);
+            } else {
+                self.dirty.remove(&pot);
             }
-            let drain = self.config.drain_millis_max;
-            for lease in account.leases.iter().filter(|l| l.held > 0) {
-                let deadline = lease.expires_at_millis.saturating_add(drain);
-                if lease.phase == Phase::Draining && now >= deadline {
-                    overdue.push((pot, lease.lease.token));
-                }
-            }
-            let forgettable = account.leases.is_empty()
-                && account.pending_call.is_none()
-                && account.demand.idle(&sizing, now)
-                && now > account.expires_high.saturating_add(self.config.expiry_margin_millis);
-            if forgettable {
-                self.forget(pot);
-                done.accounts_pruned = done.accounts_pruned.saturating_add(1);
-            }
-            self.refresh_dirty(pot);
+        }
+        for pot in forgettable {
+            debug_assert!(!self.dirty.contains(&pot), "an account with nothing left is clean");
+            self.forget(pot);
+            done.accounts_pruned = done.accounts_pruned.saturating_add(1);
         }
         done.holds_reaped = self.reap(&overdue, now);
         done
@@ -1000,7 +1050,7 @@ impl LeaseBook {
 
     /// R6: close, as released, every hold with a share in an overdue lease, and every hold of
     /// nothing older than the drain time.
-    fn reap(&mut self, overdue: &[(Pot, u64)], now: u64) -> u32 {
+    fn reap(&mut self, overdue: &BTreeSet<(Pot, u64)>, now: u64) -> u32 {
         let drain = self.config.drain_millis_max;
         let doomed_entry = |entry: &HoldEntry| {
             if entry.units == 0 {
@@ -1013,11 +1063,8 @@ impl LeaseBook {
         let mut reaped = 0u32;
         for request in doomed {
             let Some(entry) = self.holds.remove(&request) else { continue };
-            if let Some(account) = self.accounts.get_mut(&entry.pot) {
-                let _charged_nothing = account.close(&entry, 0);
-            }
+            self.free_entry(&entry);
             reaped = reaped.saturating_add(1);
-            self.refresh_dirty(entry.pot);
         }
         self.counters.holds_reaped = self.counters.holds_reaped.saturating_add(u64::from(reaped));
         reaped
