@@ -669,6 +669,27 @@ fn a_repeated_call_takes_nothing_and_returns_nothing() {
 }
 
 #[test]
+fn a_below_floor_answer_holds_the_customer_directly_until_a_grant_comes() {
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
+    let pot = Pot::cash(CustomerId::new(1));
+    assert!(matches!(book.hold(ask(1, 1, 50, 0)), Admission::Insufficient { .. }));
+    let call = book.want_more(pot, ms(0)).unwrap().call_id;
+    assert!(!book.below_floor(pot, call + 1, ms(1)), "only the call it waits on");
+    assert!(book.below_floor(pot, call, ms(1)));
+    assert!(!book.below_floor(pot, call, ms(1)), "the call is done");
+    assert!(book.direct(pot, ms(2)));
+    assert!(book.want_more(pot, ms(2)).is_none(), "no lease asked for while direct");
+    let wait = config().sizing.ask_interval_millis * 4;
+    assert!(!book.direct(pot, ms(1 + wait)), "direct ends with the empty-grant wait");
+    let again = book.want_more(pot, ms(1 + wait)).unwrap();
+    assert_ne!(again.call_id, call, "a new call after the wait");
+    let granted = Lease { call_id: again.call_id, ..lease(1, 1, 50, 60_000) };
+    assert_eq!(book.grant(granted, ms(2 + wait)), Granted::Accepted);
+    assert!(!book.direct(pot, ms(2 + wait)));
+    book.debug_check();
+}
+
+#[test]
 fn a_call_waits_for_its_answer_and_is_asked_again_under_the_same_id() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
     let customer = CustomerId::new(1);

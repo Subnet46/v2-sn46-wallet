@@ -223,6 +223,9 @@ struct Account {
     pending_call: Option<u64>,
     /// When the pending call was opened, on the book's clock.
     pending_since_millis: u64,
+    /// After the ledger answered `BelowFloor`: until this time (on the clock as shown) the
+    /// customer is held directly against the ledger, and no lease is asked for (GRILL Q2).
+    direct_until_millis: u64,
 }
 
 impl Account {
@@ -332,6 +335,8 @@ impl Account {
             return Err((GrantRefusal::StaleToken, false));
         }
         let expires_at_millis = now.saturating_add(u64::from(lease.lifetime_millis));
+        // A grant means the balance recovered: back to leases.
+        self.direct_until_millis = 0;
         self.token_high = lease.token;
         self.expires_high = self.expires_high.max(expires_at_millis);
         let amount = units_of(lease.amount);
@@ -1005,6 +1010,36 @@ impl LeaseBook {
         let want = account.wanted;
         let call_id = account.open_call(&mut self.next_call, now);
         Some(LeaseAsk { amount: charge_of(want), call_id })
+    }
+
+    /// The ledger answered the pending call `call_id` with `BelowFloor`: less than one floor per
+    /// live router is free. The call is done, and for the empty-grant wait the customer is held
+    /// directly against the ledger (`direct`) and no lease is asked for. False when `call_id` is
+    /// not the call this book waits on for `pot` (a late or foreign answer, ignored).
+    pub fn below_floor(&mut self, pot: Pot, call_id: u64, now: UnixMillis) -> bool {
+        let shown = now.get();
+        let wait = self.config.sizing.ask_interval_millis.saturating_mul(EMPTY_WAIT_FACTOR);
+        let Some(account) = self.accounts.get_mut(&pot) else { return false };
+        if account.pending_call != Some(call_id) {
+            return false;
+        }
+        account.pending_call = None;
+        account.wanted = 0;
+        account.quiet_until_millis = shown.saturating_add(wait);
+        account.direct_until_millis = shown.saturating_add(wait);
+        debug_assert!(self.direct(pot, now), "a below-floor answer starts direct holds");
+        true
+    }
+
+    /// Whether `pot` is held directly against the ledger now, after a `BelowFloor` answer. Like
+    /// the ask interval, measured on the clock as shown, and over once the wait is over even if
+    /// the clock stepped back (a remaining wait longer than any this code sets).
+    pub fn direct(&self, pot: Pot, now: UnixMillis) -> bool {
+        let wait = self.config.sizing.ask_interval_millis.saturating_mul(EMPTY_WAIT_FACTOR);
+        self.accounts.get(&pot).is_some_and(|a| {
+            let remaining = a.direct_until_millis.saturating_sub(now.get());
+            remaining > 0 && remaining <= wait
+        })
     }
 
     /// Opens a lease call for `pot` outside the sizing rule (start-up, tests): the id a grant
