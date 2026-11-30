@@ -7,21 +7,44 @@
 //! it never exceeds it, equals it exactly at the final return, and nothing mentions a lease
 //! after its final return.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sn46_types::ids::{CustomerId, RequestId, UnixMillis};
-use sn46_types::money::{Hold, Lease, Settled};
-use sn46_types::outcome::Settlement;
+use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
+use sn46_types::money::{Funding, Lease, Settled};
+use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     ACTIVE_LEASES_MAX, Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
-    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Released, SettlePath,
+    LEASES_PER_CUSTOMER_MAX, LeaseBook, Phase, Pot, RETIRED_CALLS_MAX, Released, SettlePath,
 };
-use sn46_wallet::record::{LeasePart, ReturnRecord, SettleRecord};
+use sn46_wallet::record::{LeasePart, LeaseReturn, SettlementRecord};
 use sn46_wallet::sizing::Sizing;
 
-use super::{Bytes, HoldMeta, caller, card, charge, provider, request, served, slot};
+use super::{Bytes, HoldMeta, caller, card, charge, facts, provider, request, served, slot};
 
 const CUSTOMERS: u64 = 5;
+const POTS: [Funding; 3] = [Funding::Cash, Funding::Promo, Funding::Canary];
+
+/// The model keeps one account per customer and pot, as the book does, under one number.
+fn pot_key(customer: u64, funding: Funding) -> u64 {
+    customer * 4 + u64::from(funding.code() - 1)
+}
+
+/// The book's pot for a model key.
+fn pot_of(key: u64) -> Pot {
+    let funding = Funding::from_code(u8::try_from(key % 4).unwrap() + 1).unwrap();
+    Pot { customer: CustomerId::new(key / 4), funding }
+}
+
+/// Every key a customer below `CUSTOMERS` can have.
+fn all_keys() -> impl Iterator<Item = u64> {
+    (0..CUSTOMERS).flat_map(|c| POTS.map(|f| pot_key(c, f)))
+}
+
+/// A lease token: the pot's code in the low bits, so tokens never repeat across one customer's
+/// pots (the ledger's lease ids are unique) while staying monotone within a pot.
+fn token_in(n: u64, funding: Funding) -> u64 {
+    (n << 2) | u64::from(funding.code() - 1)
+}
 
 #[derive(Debug, Clone)]
 struct MLease {
@@ -63,6 +86,8 @@ struct MAccount {
     token_high: u64,
     expires_high: u64,
     last_hold: Option<u64>,
+    pending_call: Option<u64>,
+    pending_since: u64,
 }
 
 impl MAccount {
@@ -120,6 +145,7 @@ impl MAccount {
 
 #[derive(Debug, Clone)]
 struct MHold {
+    issue: u64,
     customer: u64,
     amount: u64,
     opened: u64,
@@ -135,7 +161,8 @@ enum MGrant {
 
 #[derive(Debug, PartialEq, Eq)]
 enum MHoldAnswer {
-    Held,
+    /// With the issue number the book must have given the hold.
+    Held(u64),
     Insufficient(u64),
     Refused(HoldRefusal),
 }
@@ -145,6 +172,12 @@ struct Model {
     accounts: BTreeMap<u64, MAccount>,
     holds: BTreeMap<RequestId, MHold>,
     recent: VecDeque<(RequestId, Settled)>,
+    /// The id the next lease call gets.
+    next_call: u64,
+    /// Calls retired unanswered, by id, with the pot they were for: their late grant goes back.
+    retired: BTreeMap<u64, u64>,
+    /// The issue number of the last hold admitted.
+    issued: u64,
     now: u64,
 }
 
@@ -154,12 +187,71 @@ impl Model {
         self.now
     }
 
-    fn account_or_new(&mut self, customer: u64) -> Option<&mut MAccount> {
-        let room = self.accounts.len() < self.config.customers_max as usize;
-        if !room && !self.accounts.contains_key(&customer) {
+    /// Customers with an account in any pot: `customers_max` counts these, not pots.
+    fn customers(&self) -> usize {
+        self.accounts.keys().map(|key| key / 4).collect::<BTreeSet<_>>().len()
+    }
+
+    fn account_or_new(&mut self, key: u64) -> Option<&mut MAccount> {
+        let known = self.accounts.keys().any(|k| k / 4 == key / 4);
+        let room = known || self.customers() < self.config.customers_max as usize;
+        if !room {
             return None;
         }
-        Some(self.accounts.entry(customer).or_default())
+        Some(self.accounts.entry(key).or_default())
+    }
+
+    /// A grant for a call that is not the one awaited: the first answer to a retired call goes
+    /// back whole (when it carries money), anything else takes and returns nothing.
+    fn refused_call(&mut self, lease: &Lease) -> MGrant {
+        let key = pot_key(lease.customer.get(), lease.funding);
+        if self.retired.get(&lease.call_id) == Some(&key) {
+            self.retired.remove(&lease.call_id);
+            return MGrant::Refused(GrantRefusal::RetiredCall, lease.amount.units().get() > 0);
+        }
+        let reason = if lease.call_id < self.next_call {
+            GrantRefusal::RepeatedCall
+        } else {
+            GrantRefusal::UnaskedCall
+        };
+        MGrant::Refused(reason, false)
+    }
+
+    fn retire(&mut self, call: u64, key: u64) {
+        self.retired.insert(call, key);
+        if self.retired.len() > RETIRED_CALLS_MAX {
+            self.retired.pop_first();
+        }
+    }
+
+    /// The book's `ask`: the pending call, or a new one; none without room for the customer.
+    fn ask(&mut self, customer: u64, now: u64) -> Option<u64> {
+        let now = self.tick(now);
+        let next = self.next_call;
+        let account = self.account_or_new(customer)?;
+        if let Some(call) = account.pending_call {
+            return Some(call);
+        }
+        account.pending_call = Some(next);
+        account.pending_since = now;
+        self.next_call = next + 1;
+        Some(next)
+    }
+
+    /// What the book's `want_more` did, when it asked: the same call again, or the next new one.
+    fn asked(&mut self, customer: u64, call_id: u64) {
+        let next = self.next_call;
+        let now = self.now;
+        let account = self.accounts.get_mut(&customer).expect("want_more asks for known customers");
+        match account.pending_call {
+            Some(pending) => assert_eq!(call_id, pending, "unanswered: asked again under its id"),
+            None => {
+                assert_eq!(call_id, next, "a new call takes the next id");
+                account.pending_call = Some(call_id);
+                account.pending_since = now;
+                self.next_call = next + 1;
+            }
+        }
     }
 
     fn grant(&mut self, lease: Lease, now: u64) -> MGrant {
@@ -168,19 +260,25 @@ impl Model {
         if lease.token == 0 {
             return MGrant::Refused(GrantRefusal::ZeroToken, false);
         }
-        let Some(account) = self.account_or_new(lease.customer.get()) else {
-            return MGrant::Refused(GrantRefusal::TooManyCustomers, true);
-        };
+        let key = pot_key(lease.customer.get(), lease.funding);
+        let awaited =
+            self.accounts.get(&key).is_some_and(|a| a.pending_call == Some(lease.call_id));
+        if !awaited {
+            return self.refused_call(&lease);
+        }
+        let account = self.accounts.get_mut(&key).unwrap();
+        account.pending_call = None;
+        let expires = now.saturating_add(u64::from(lease.lifetime_millis));
         if lease.token <= account.token_high {
             return MGrant::Refused(GrantRefusal::StaleToken, false);
         }
         account.token_high = lease.token;
-        account.expires_high = account.expires_high.max(lease.expires_at.get());
+        account.expires_high = account.expires_high.max(expires);
         let amount = lease.amount.units().get();
         if amount == 0 {
             return MGrant::Empty;
         }
-        if lease.expires_at.get() <= now.saturating_add(margin) {
+        if expires <= now.saturating_add(margin) {
             return MGrant::Refused(GrantRefusal::AlreadyExpired, true);
         }
         if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
@@ -192,7 +290,7 @@ impl Model {
         account.leases.push(MLease {
             token: lease.token,
             amount,
-            expires: lease.expires_at.get(),
+            expires,
             active: true,
             available: u128::from(amount),
             held: 0,
@@ -217,7 +315,7 @@ impl Model {
 
     fn hold(&mut self, meta: &HoldMeta, now: u64) -> MHoldAnswer {
         let now = self.tick(now);
-        self.expire_customer(meta.customer, now);
+        self.expire_customer(pot_key(meta.customer, meta.funding()), now);
         if self.holds.contains_key(&meta.request)
             || self.recent.iter().any(|(r, _)| *r == meta.request)
         {
@@ -228,7 +326,7 @@ impl Model {
         }
         let mut parts = Vec::new();
         if meta.amount > 0 {
-            let Some(account) = self.account_or_new(meta.customer) else {
+            let Some(account) = self.account_or_new(pot_key(meta.customer, meta.funding())) else {
                 return MHoldAnswer::Insufficient(0);
             };
             account.last_hold = Some(account.last_hold.unwrap_or(0).max(now));
@@ -240,14 +338,24 @@ impl Model {
                 }
             }
         }
-        let hold = MHold { customer: meta.customer, amount: meta.amount, opened: now, parts };
+        self.issued += 1;
+        let hold = MHold {
+            issue: self.issued,
+            customer: pot_key(meta.customer, meta.funding()),
+            amount: meta.amount,
+            opened: now,
+            parts,
+        };
         self.holds.insert(meta.request, hold);
-        MHoldAnswer::Held
+        MHoldAnswer::Held(self.issued)
     }
 
     fn matching(&mut self, meta: &HoldMeta) -> Option<MHold> {
         let hold = self.holds.get(&meta.request)?;
-        if hold.customer != meta.customer || hold.amount != meta.amount {
+        if hold.issue != meta.issue
+            || hold.customer != pot_key(meta.customer, meta.funding())
+            || hold.amount != meta.amount
+        {
             return None;
         }
         self.holds.remove(&meta.request)
@@ -263,7 +371,7 @@ impl Model {
         self.tick(now);
         let charged = u128::from(computed.charged.units().get());
         let (path, parts) = if let Some(hold) = self.matching(meta) {
-            let parts = match self.accounts.get_mut(&meta.customer) {
+            let parts = match self.accounts.get_mut(&pot_key(meta.customer, meta.funding())) {
                 Some(account) => account.close(&hold.parts, charged),
                 None => Vec::new(),
             };
@@ -271,7 +379,7 @@ impl Model {
         } else if let Some((_, stored)) = self.recent.iter().find(|(r, _)| *r == meta.request) {
             return (SettlePath::Repeat, Vec::new(), Some(*stored));
         } else {
-            let taken = match self.accounts.get_mut(&meta.customer) {
+            let taken = match self.accounts.get_mut(&pot_key(meta.customer, meta.funding())) {
                 Some(account) if charged > 0 => {
                     account.take(charged).map(|parts| account.close(&parts, charged))
                 }
@@ -296,7 +404,7 @@ impl Model {
         let Some(hold) = self.matching(meta) else {
             return Released::Unknown;
         };
-        if let Some(account) = self.accounts.get_mut(&meta.customer) {
+        if let Some(account) = self.accounts.get_mut(&pot_key(meta.customer, meta.funding())) {
             account.close(&hold.parts, 0);
         }
         Released::Freed
@@ -308,16 +416,21 @@ impl Model {
         };
         let unused = u64::try_from(account.available()).unwrap_or(u64::MAX);
         account.leases.iter_mut().filter(|l| l.active).for_each(MLease::retire);
+        if let Some(call) = account.pending_call.take() {
+            self.retire(call, customer);
+        }
         unused
     }
 
     /// (leases expired, holds reaped, customers idled, accounts pruned)
-    fn expire(&mut self, now: u64) -> (u32, u32, u32, u32) {
+    fn expire(&mut self, now: u64) -> (u32, u32, u32, u32, u32) {
         let now = self.tick(now);
         let (margin, drain) = (self.config.expiry_margin_millis, self.config.drain_millis_max);
         let idle_millis = self.config.sizing.idle_millis;
-        let (mut expired, mut idled, mut pruned) = (0, 0, 0);
+        let (mut expired, mut idled, mut pruned, mut retired) = (0, 0, 0, 0);
+        let timeout = self.config.call_timeout_millis;
         let mut overdue = Vec::new();
+        let mut retired_now = Vec::new();
         let customers: Vec<u64> = self.accounts.keys().copied().collect();
         for customer in customers {
             let account = self.accounts.get_mut(&customer).unwrap();
@@ -326,6 +439,12 @@ impl Model {
                     lease.retire();
                     expired += 1;
                 }
+            }
+            if now >= account.pending_since.saturating_add(timeout)
+                && let Some(call) = account.pending_call.take()
+            {
+                retired_now.push((call, customer));
+                retired += 1;
             }
             if account.leases.iter().any(|l| l.active) && account.idle(idle_millis, now) {
                 account.leases.iter_mut().filter(|l| l.active).for_each(MLease::retire);
@@ -337,12 +456,16 @@ impl Model {
                 }
             }
             if account.leases.is_empty()
+                && account.pending_call.is_none()
                 && account.idle(idle_millis, now)
                 && now > account.expires_high.saturating_add(margin)
             {
                 self.accounts.remove(&customer);
                 pruned += 1;
             }
+        }
+        for (call, key) in retired_now {
+            self.retire(call, key);
         }
         let doomed: Vec<RequestId> = self
             .holds
@@ -362,7 +485,7 @@ impl Model {
                 account.close(&hold.parts, 0);
             }
         }
-        (expired, reaped, idled, pruned)
+        (expired, reaped, idled, pruned, retired)
     }
 
     /// (customer, token, amount, last), in the order the book hands them out.
@@ -377,7 +500,12 @@ impl Model {
                     continue;
                 }
                 let last = lease.closable();
-                out.push((customer, lease.token, u64::try_from(lease.returning).unwrap(), last));
+                out.push((
+                    customer / 4,
+                    lease.token,
+                    u64::try_from(lease.returning).unwrap(),
+                    last,
+                ));
                 lease.returned += lease.returning;
                 lease.returning = 0;
                 if last {
@@ -417,7 +545,7 @@ impl LedgerEye {
             entry.2 = true;
         }
     }
-    fn settle(&mut self, record: &SettleRecord) {
+    fn settle(&mut self, record: &SettlementRecord) {
         let fields = record.fields();
         for part in fields.parts {
             if part.token != 0 {
@@ -426,7 +554,7 @@ impl LedgerEye {
             }
         }
     }
-    fn ret(&mut self, record: &ReturnRecord) {
+    fn ret(&mut self, record: &LeaseReturn) {
         let f = record.fields();
         self.used(f.customer.get(), f.token, u128::from(f.amount.units().get()), f.last);
     }
@@ -450,6 +578,7 @@ fn config(b: &mut Bytes<'_>) -> BookConfig {
         settled_recent_max: b.below(9) as u32,
         expiry_margin_millis: b.below(4),
         drain_millis_max: b.below(21),
+        call_timeout_millis: b.below(30),
         sizing: Sizing {
             window_millis: 1 + b.below(8),
             horizon_windows: 1 + b.below(3) as u32,
@@ -474,24 +603,39 @@ fn expected_parts(parts: &[(u64, u128)]) -> [LeasePart; 2] {
 impl Run {
     fn grant(&mut self, b: &mut Bytes<'_>) {
         let customer = b.below(CUSTOMERS);
-        let high = self.model.accounts.get(&customer).map_or(0, |a| a.token_high);
+        let funding = POTS[usize::from(b.u8() % 3)];
+        let key = pot_key(customer, funding);
+        let high = self.model.accounts.get(&key).map_or(0, |a| a.token_high);
         let token = match b.u8() % 8 {
             0 => 0,
             1 => high,
-            2 => b.below(6),
-            3 => b.u64(),
-            _ => high.saturating_add(1),
+            2 => token_in(b.below(6), funding),
+            3 => token_in(b.u64() >> 2, funding),
+            _ => token_in((high >> 2).saturating_add(1), funding),
         };
-        let expires_at = match b.u8() % 6 {
-            0 => u64::MAX,
-            1 => b.below(40),
-            _ => self.now.saturating_add(b.below(40)),
+        let lifetime_millis = match b.u8() % 6 {
+            0 => u32::MAX,
+            1 => 0,
+            _ => u32::try_from(b.below(40)).unwrap(),
+        };
+        // Mostly the call the book awaits; sometimes an earlier or a never-made one, so repeats
+        // and unasked grants are explored.
+        let call_id = match b.u8() % 8 {
+            0 => b.below(self.model.next_call.saturating_add(2)),
+            1 => b.u64(),
+            _ => {
+                let got = self.book.ask(pot_of(key), UnixMillis::new(self.now));
+                assert_eq!(got, self.model.ask(key, self.now));
+                got.unwrap_or(u64::MAX)
+            }
         };
         let lease = Lease {
             customer: CustomerId::new(customer),
+            funding,
             amount: charge(b.amount()),
-            expires_at: UnixMillis::new(expires_at),
+            lifetime_millis,
             token,
+            call_id,
         };
         let got = self.book.grant(lease, UnixMillis::new(self.now));
         let want = self.model.grant(lease, self.now);
@@ -529,6 +673,7 @@ impl Run {
             amount: b.amount(),
             card: b.u8(),
             promo: b.flag(),
+            issue: 0,
         };
         let got = self.book.hold(HoldRequest {
             request: meta.request,
@@ -541,14 +686,19 @@ impl Run {
         let want = self.model.hold(&meta, self.now);
         match got {
             Admission::Held(hold) => {
-                assert_eq!(want, MHoldAnswer::Held);
+                let MHoldAnswer::Held(issue) = want else { panic!("model refused: {want:?}") };
+                assert_eq!(hold.terms().issue(), issue);
+                let meta = HoldMeta { issue, ..meta };
                 assert_eq!(hold.request(), meta.request);
                 assert_eq!(hold.amount(), charge(meta.amount));
                 self.open.push((hold, meta));
             }
             Admission::Insufficient { available } => {
                 assert_eq!(want, MHoldAnswer::Insufficient(available.units().get()));
-                assert!(u128::from(meta.amount) > self.book.available(meta.customer.into_id()));
+                assert!(
+                    u128::from(meta.amount)
+                        > self.book.available(pot_of(pot_key(meta.customer, meta.funding())))
+                );
             }
             Admission::Refused(why) => assert_eq!(want, MHoldAnswer::Refused(why)),
         }
@@ -573,6 +723,7 @@ impl Run {
                     amount: b.amount(),
                     card: b.u8(),
                     promo: b.flag(),
+                    issue: 0,
                 };
                 Some((meta.forge(), meta))
             }
@@ -586,7 +737,7 @@ impl Run {
 
     fn settle(&mut self, b: &mut Bytes<'_>) {
         let Some((hold, meta)) = self.pick(b) else { return };
-        let settlement = Settlement::new(hold, slot(), provider(b.u8()), served(b));
+        let settlement = hold.settle(facts(slot(), provider(b.u8())), served(b));
         let computed = settlement.compute();
         let got = self.book.settle(settlement, UnixMillis::new(self.now));
         let (path, parts, stored) = self.model.settle(&meta, computed, self.now);
@@ -633,13 +784,14 @@ impl Run {
     fn compare(&self) {
         self.book.debug_check();
         assert_eq!(self.book.holds_open() as usize, self.model.holds.len());
-        assert_eq!(self.book.customers() as usize, self.model.accounts.len());
+        assert_eq!(self.book.customers() as usize, self.model.customers());
+        assert_eq!(self.book.accounts() as usize, self.model.accounts.len());
         let mut pending = false;
-        for customer in 0..CUSTOMERS {
-            let got = self.book.leases(CustomerId::new(customer));
+        for customer in all_keys() {
+            let got = self.book.leases(pot_of(customer));
             let empty = Vec::new();
             let want = self.model.accounts.get(&customer).map_or(&empty, |a| &a.leases);
-            assert_eq!(got.len(), want.len(), "customer {customer}");
+            assert_eq!(got.len(), want.len(), "pot {customer}");
             for (g, w) in got.iter().zip(want) {
                 assert_eq!(g.lease.token, w.token);
                 assert_eq!(g.lease.amount.units().get(), w.amount);
@@ -671,8 +823,8 @@ impl Run {
             let got = self.book.release(hold);
             assert_eq!(got, self.model.release(&meta));
         }
-        for customer in 0..CUSTOMERS {
-            let got = self.book.give_back(CustomerId::new(customer));
+        for customer in all_keys() {
+            let got = self.book.give_back(pot_of(customer));
             assert_eq!(got.units().get(), self.model.give_back(customer));
         }
         self.compare();
@@ -685,8 +837,8 @@ impl Run {
         }
         self.compare();
         assert_eq!(self.book.holds_open(), 0);
-        for customer in 0..CUSTOMERS {
-            assert!(self.book.leases(CustomerId::new(customer)).is_empty(), "a lease lingers");
+        for customer in all_keys() {
+            assert!(self.book.leases(pot_of(customer)).is_empty(), "a lease lingers");
         }
         for (key, (granted, used, closed)) in &self.eye.leases {
             assert!(closed, "lease {key:?} never got its final return");
@@ -695,25 +847,19 @@ impl Run {
     }
 }
 
-trait IntoId {
-    fn into_id(self) -> CustomerId;
-}
-impl IntoId for u64 {
-    fn into_id(self) -> CustomerId {
-        CustomerId::new(self)
-    }
-}
-
 pub fn run(data: &[u8]) {
     let mut b = Bytes::new(data);
     let config = config(&mut b);
     let mut run = Run {
-        book: LeaseBook::new(config),
+        book: LeaseBook::new(config, RouterInstance::new(1), 1),
         model: Model {
             config,
             accounts: BTreeMap::new(),
             holds: BTreeMap::new(),
             recent: VecDeque::new(),
+            next_call: 1,
+            retired: BTreeMap::new(),
+            issued: 0,
             now: 0,
         },
         eye: LedgerEye::default(),
@@ -731,19 +877,20 @@ pub fn run(data: &[u8]) {
             7..=8 => run.settle(&mut b),
             9 => run.release(&mut b),
             10 => {
-                let customer = b.below(CUSTOMERS);
-                let want = run.book.want_more(CustomerId::new(customer), UnixMillis::new(run.now));
+                let customer = pot_key(b.below(CUSTOMERS), POTS[usize::from(b.u8() % 3)]);
+                let want = run.book.want_more(pot_of(customer), UnixMillis::new(run.now));
                 run.model.tick(run.now);
                 if let Some(want) = want {
-                    assert!(want.units().get() > 0, "asking for nothing is not asking");
+                    assert!(want.amount.units().get() > 0, "asking for nothing is not asking");
                     assert!(run.model.accounts.contains_key(&customer));
+                    run.model.asked(customer, want.call_id);
                 }
             }
             11 => {
-                let customer = b.below(CUSTOMERS);
-                let got = run.book.give_back(CustomerId::new(customer));
+                let customer = pot_key(b.below(CUSTOMERS), POTS[usize::from(b.u8() % 3)]);
+                let got = run.book.give_back(pot_of(customer));
                 assert_eq!(got.units().get(), run.model.give_back(customer));
-                assert_eq!(run.book.available(CustomerId::new(customer)), 0);
+                assert_eq!(run.book.available(pot_of(customer)), 0);
             }
             12 => {
                 let got = run.book.expire(UnixMillis::new(run.now));
@@ -753,6 +900,7 @@ pub fn run(data: &[u8]) {
                     got.holds_reaped,
                     got.customers_idled,
                     got.accounts_pruned,
+                    got.calls_retired,
                 );
                 assert_eq!(got, want);
             }

@@ -14,12 +14,14 @@ pub mod spool_fuzz;
 pub mod world;
 
 use sn46_types::ids::{
-    CustomerId, Hotkey, KeyId, Model, Provider, RateVersion, RequestId, SlotId, SlotNo,
+    AttemptNo, CustomerId, Hotkey, KeyId, Model, Payee, Provider, RateVersion, RequestId, SlotId,
+    SlotNo, Uid,
 };
-use sn46_types::money::{Funding, Hold};
-use sn46_types::outcome::{FaultSide, Served};
+use sn46_types::money::{Funding, HeldTerms};
+use sn46_types::outcome::{AttemptFacts, FaultSide, Served};
 use sn46_types::request::Caller;
 use sn46_types::units::{Amount, Charge, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
+use sn46_wallet::book::Hold;
 
 /// The fuzzer's bytes, read front to back. When they run out every read is zero, so any prefix
 /// of an input is an input.
@@ -92,6 +94,20 @@ pub fn slot() -> SlotId {
     SlotId { hotkey: Hotkey::from_public_key([7; 32]), no: SlotNo::new(3).unwrap() }
 }
 
+/// The attempt a test settlement came from: a miner's first attempt, nothing measured.
+pub fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
+    AttemptFacts {
+        attempt: AttemptNo::FIRST,
+        payee: Payee::Uid(Uid::new(1)),
+        slot: Some(slot),
+        group: 1,
+        provider,
+        ttft_ms: 0,
+        tokens_per_sec: 0,
+        hedge: sn46_types::record::HedgeRole::None,
+    }
+}
+
 /// Three rate cards: a cheap one (so prices land near small holds), the dearest allowed, and a
 /// free one.
 pub fn card(which: u8) -> RateCard {
@@ -141,7 +157,7 @@ pub fn provider(which: u8) -> Provider {
 }
 
 /// What a hold was made from, so the harness can forge a second copy of it (the type forbids
-/// `Clone`, but `Hold::issued_by_wallet` is public: see the findings).
+/// `Clone`; `Hold::forge_for_tests` exists only under the `test-support` feature).
 #[derive(Debug, Clone, Copy)]
 pub struct HoldMeta {
     pub request: RequestId,
@@ -149,6 +165,8 @@ pub struct HoldMeta {
     pub amount: u64,
     pub card: u8,
     pub promo: bool,
+    /// The book's issue number for the hold; 0 for one it never issued.
+    pub issue: u64,
 }
 
 impl HoldMeta {
@@ -156,12 +174,15 @@ impl HoldMeta {
         if self.promo { Funding::Promo } else { Funding::Cash }
     }
     pub fn forge(&self) -> Hold {
-        Hold::issued_by_wallet(
-            self.request,
-            caller(self.customer),
-            charge(self.amount),
-            card(self.card),
-            self.funding(),
+        Hold::forge_for_tests(
+            HeldTerms::new(
+                self.request,
+                caller(self.customer),
+                charge(self.amount),
+                card(self.card),
+                self.funding(),
+            )
+            .issued(self.issue),
         )
     }
 }

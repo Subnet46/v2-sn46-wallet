@@ -9,7 +9,15 @@ description = "DRAFT: customer money in one router. Leases, holds, the settlemen
 workspace = true
 
 [dependencies]
-sn46-types = { path = "../../../sn46-shared/crates/sn46-types" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "bbe266035f05d87b5b366802a746b0c8bf977e8e" }
 # The record checksum. Already in the tree (sn46-types, measured in experiment M).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 thiserror = "2"
+
+[features]
+# `Hold::forge_for_tests`, for tests of what the book does with a hold it never issued. Enabled only
+# by test builds (this crate's own and sn46-flow's), never by a service.
+test-support = []
+
+[dev-dependencies]
+sn46-wallet = { path = ".", features = ["test-support"] }
