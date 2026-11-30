@@ -40,7 +40,8 @@ use sn46_types::request::Caller;
 use sn46_types::units::{Charge, RateCard};
 
 use crate::record::{
-    LeasePart, LeaseReturn, LeaseReturnFields, PARTS_MAX, SettlementFields, SettlementRecord,
+    HedgeRole, LeasePart, LeaseReturn, LeaseReturnFields, PARTS_MAX, SettlementFields,
+    SettlementRecord,
 };
 use crate::sizing::{self, Demand, Sizing};
 use crate::{charge_of, units_of};
@@ -504,6 +505,15 @@ impl Hold {
     pub fn settle(self, attempt: AttemptFacts, served: Served) -> Settlement {
         Settlement::new(self.0, attempt, served)
     }
+
+    /// The row of a hedge's losing attempt (ADR 0014): the same terms, not the hold. It charges
+    /// nobody and pays the miner for its prompt from our pot; the hold stays open for the winner.
+    /// Settled with [`LeaseBook::settle_loser`], which never touches a hold.
+    pub fn loser(&self, attempt: AttemptFacts, served: Served) -> Settlement {
+        debug_assert_eq!(attempt.hedge, HedgeRole::Loser);
+        debug_assert!(!served.charges_customer(), "a lost hedge charges nobody");
+        Settlement::new(self.0, attempt, served)
+    }
 }
 
 /// What `hold` answered.
@@ -562,6 +572,8 @@ pub enum SettlePath {
     Repeat,
     /// R8: no matching open hold. `leased` says whether an active lease covered the charge.
     Orphan { leased: bool },
+    /// A hedge's losing attempt: its own row, on us, beside the winner's (ADR 0014).
+    HedgeLoser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,6 +610,8 @@ pub struct Counters {
     pub holds_issued: u64,
     pub holds_settled: u64,
     pub holds_released: u64,
+    /// Rows written for hedges' losing attempts: not holds, so outside the identity above.
+    pub hedge_losers: u64,
     pub holds_reaped: u64,
     pub settles_repeated: u64,
     pub settles_orphan_leased: u64,
@@ -870,6 +884,20 @@ impl LeaseBook {
         let record = settle_record(&settlement, computed, parts, self.router, now);
         debug_assert!(record.is_some(), "a computed settlement is always a valid record");
         SettleOutcome { settled: computed, record, path }
+    }
+
+    /// A hedge's losing attempt (ADR 0014): a row of its own, unique on (request, attempt). It
+    /// charges nothing, so no lease moves and the request's hold is left for the winner.
+    pub fn settle_loser(&mut self, settlement: Settlement, now: UnixMillis) -> SettleOutcome {
+        let now = self.tick(now);
+        let computed = settlement.compute();
+        debug_assert_eq!(settlement.attempt().hedge, HedgeRole::Loser);
+        debug_assert_eq!(computed.charged, Charge::ZERO, "a lost hedge charges nobody");
+        self.counters.hedge_losers = self.counters.hedge_losers.saturating_add(1);
+        let parts = [LeasePart::NONE; PARTS_MAX];
+        let record = settle_record(&settlement, computed, parts, self.router, now);
+        debug_assert!(record.is_some(), "a computed settlement is always a valid record");
+        SettleOutcome { settled: computed, record, path: SettlePath::HedgeLoser }
     }
 
     /// R8: charge an active lease when one covers it, else leave it to the ledger.

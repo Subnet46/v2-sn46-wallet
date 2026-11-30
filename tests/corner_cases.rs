@@ -1437,3 +1437,39 @@ fn cash_and_promo_never_mix() {
     assert_eq!(available(&book, 1), 100, "the cash lease is untouched");
     book.debug_check();
 }
+
+#[test]
+fn a_lost_hedge_gets_its_own_row_on_us_and_leaves_the_hold_to_the_winner() {
+    // ADR 0014: the loser is paid for its prompt from our pot; the winner settles the hold.
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let _ = grant(&mut book, lease(1, 1, 1_000, 60_000), ms(0));
+    let hold = held(&mut book, 1, 1, 100, 0);
+    let loser_facts = sn46_types::outcome::AttemptFacts {
+        attempt: sn46_types::ids::AttemptNo::FIRST,
+        hedge: sn46_wallet::record::HedgeRole::Loser,
+        ..facts(slot(), Provider::Surplus)
+    };
+    let prompt = sn46_types::units::Tokens::uncached(10, 0);
+    let served = Served::Interrupted { side: FaultSide::Router, delivered: prompt };
+    let lost = book.settle_loser(hold.loser(loser_facts, served), ms(1));
+    assert_eq!(lost.path, SettlePath::HedgeLoser);
+    assert_eq!(lost.settled.charged.units().get(), 0, "nobody is charged");
+    assert!(lost.settled.owed.units().get() > 0, "the miner is paid for its prompt");
+    let record = lost.record.unwrap();
+    assert_eq!(record.fields().hedge, sn46_wallet::record::HedgeRole::Loser);
+    assert_eq!(book.holds_open(), 1, "the hold is still the winner's");
+    assert_eq!(available(&book, 1), 900, "no lease moved");
+    // The winner, attempt 2, settles the hold as usual.
+    let winner_facts = sn46_types::outcome::AttemptFacts {
+        attempt: sn46_types::ids::AttemptNo::from_wire(2).unwrap(),
+        hedge: sn46_wallet::record::HedgeRole::Winner,
+        ..facts(slot(), Provider::DeepInfra)
+    };
+    let won = book.settle(hold.settle(winner_facts, priced(60)), ms(2));
+    assert_eq!(won.path, SettlePath::Tracked);
+    assert_eq!(book.holds_open(), 0);
+    let won_record = won.record.unwrap();
+    let (a, b) = (record.fields(), won_record.fields());
+    assert_ne!((a.request, a.attempt), (b.request, b.attempt), "two rows, unique on both");
+    book.debug_check();
+}
