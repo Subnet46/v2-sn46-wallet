@@ -1,0 +1,7 @@
+# Build output goes to ../.wtrs/.container-target (AGENTS.md); these catch local builds.
+target/
+# Fuzz working state: corpora regrow, logs are per run. Crash inputs (artifacts/) and seeds are kept.
+**/fuzz/corpus/
+**/fuzz/logs/
+**/fuzz/coverage/
+__pycache__/

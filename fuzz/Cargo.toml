@@ -12,7 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 sn46-wallet = { path = "..", features = ["test-support"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 

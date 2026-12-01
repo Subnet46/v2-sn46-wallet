@@ -1,0 +1,9 @@
+# TigerStyle: nothing hides behind a horizontal scrollbar. 100 columns, 4 spaces.
+max_width = 100
+tab_spaces = 4
+use_small_heuristics = "Max"
+# Needs nightly rustfmt (`cargo +nightly fmt`): comments are held to the same 100 columns as code.
+unstable_features = true
+wrap_comments = true
+comment_width = 100
+format_code_in_doc_comments = true

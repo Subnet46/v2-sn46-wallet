@@ -9,7 +9,7 @@ description = "DRAFT: customer money in one router. Leases, holds, the settlemen
 workspace = true
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 # The record checksum. Already in the tree (sn46-types, measured in experiment M).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 thiserror = "2"
@@ -21,3 +21,43 @@ test-support = []
 
 [dev-dependencies]
 sn46-wallet = { path = ".", features = ["test-support"] }
+
+# This crate is its own repo (ADR 0023): the workspace settings sn46-shared's root carries.
+[workspace]
+resolver = "3"
+exclude = ["fuzz", "reference", "alloc-check"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+# TigerStyle: every warning matters, at the strictest setting we can keep clean.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+too_many_lines = "deny"
+too_many_arguments = "deny"
+disallowed_macros = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cognitive_complexity = "warn"
+
+# The canary build (L4, ADR 0010): release code with debug assertions and overflow checks on, run
+# on one router and in the dev proxy image, so assertions meet real traffic. A tripped assertion
+# fails one request, never the process.
+[profile.canary]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"

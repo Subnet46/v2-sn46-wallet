@@ -1,0 +1,20 @@
+# TigerStyle: a function fits on a screen.
+too-many-lines-threshold = 70
+# TigerStyle: a function taking several values of one type takes a struct with named fields.
+too-many-arguments-threshold = 5
+
+disallowed-macros = [
+    # Services log through sn46-log events only: a free-form line is a message the watcher has never seen, and a
+    # formatted string is where a secret or a customer's text leaks.
+    { path = "std::println", reason = "log a typed sn46-log event" },
+    { path = "std::eprintln", reason = "log a typed sn46-log event" },
+    { path = "std::dbg", reason = "log a typed sn46-log event" },
+    { path = "tracing::info", reason = "log a typed sn46-log event" },
+    { path = "tracing::warn", reason = "log a typed sn46-log event" },
+    { path = "tracing::error", reason = "log a typed sn46-log event" },
+    { path = "tracing::debug", reason = "log a typed sn46-log event" },
+    # (`assert!` is banned too, by tests/style.rs: this lint cannot tell it from `debug_assert!`, which expands to it.)
+    { path = "std::unreachable", reason = "handle the case or debug_assert! and return an error" },
+    { path = "std::todo", reason = "no unfinished code paths" },
+    { path = "std::unimplemented", reason = "no unfinished code paths" },
+]
