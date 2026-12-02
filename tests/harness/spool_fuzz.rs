@@ -5,6 +5,7 @@
 //! strict mode it yields exactly the undamaged prefix; in salvage mode a superset of it, still in
 //! order. Replaying twice into an idempotent sink changes nothing the second time.
 
+use sn46_types::routing::SpeedStep;
 use std::collections::BTreeMap;
 
 use sn46_types::ids::{AttemptNo, CustomerId, Payee, RequestId, RouterInstance, Uid, UnixMillis};
@@ -88,6 +89,14 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         } else {
             [HedgeRole::None, HedgeRole::Winner][usize::from(b.u8() % 2)]
         },
+        speed: [
+            None,
+            Some(SpeedStep::Half),
+            Some(SpeedStep::ThreeQuarters),
+            Some(SpeedStep::One),
+            Some(SpeedStep::OneAndAQuarter),
+            Some(SpeedStep::OneAndAHalf),
+        ][usize::from(b.u8() % 6)],
         recovered: priced == 0 && b.flag(),
         at: UnixMillis::new(b.u64()),
     };

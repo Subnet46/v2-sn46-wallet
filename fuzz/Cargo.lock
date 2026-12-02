@@ -227,7 +227,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=5f90db9b4a12c7ad43a33981660633cd4f7c241c#5f90db9b4a12c7ad43a33981660633cd4f7c241c"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=410777502d08d4c76f435cac4b5d7186778f9ec2#410777502d08d4c76f435cac4b5d7186778f9ec2"
 dependencies = [
  "blake2",
  "bs58",
