@@ -395,5 +395,6 @@ fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
         ttft_ms: 0,
         tokens_per_sec: 0,
         hedge: sn46_types::record::HedgeRole::None,
+        speed: None,
     }
 }
