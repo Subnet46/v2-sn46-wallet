@@ -3,7 +3,7 @@ name = "sn46-wallet"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
-description = "DRAFT: customer money in one router. Leases, holds, the settlement spool and its batch writer. No I/O."
+description = "Customer money in one router. Leases, holds, the settlement spool and its batch writer. No I/O."
 
 [lints]
 workspace = true
