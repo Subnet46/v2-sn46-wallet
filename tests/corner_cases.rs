@@ -937,12 +937,13 @@ fn record_from_a_newer_format_is_reported_not_guessed() {
     let clean = file(1, 1, &[ret(1), ret(2), ret(3)]);
     // a newer record version, correctly checksummed
     let mut newer = clean.clone();
-    newer[at(1) + 4] = 2;
+    let next = sn46_types::record::RECORD_VERSION + 1;
+    newer[at(1) + 4] = next;
     reseal(&mut newer[at(1)..at(2)]);
     let scanned = scan(&newer, Mode::Salvage, |_| {});
     assert_eq!(
         scanned.first_bad.unwrap().reason,
-        BadReason::Record(RecordError::Version { found: 2 })
+        BadReason::Record(RecordError::Version { found: next })
     );
     assert_eq!(scanned.verdict(), Verdict::NewerFormat);
     assert_eq!(seqs(&newer, Mode::Strict), vec![1]);
