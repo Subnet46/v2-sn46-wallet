@@ -59,6 +59,7 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         _ => [LeasePart { token: b.u64().max(1), amount: charge(charged) }, LeasePart::NONE],
     };
     let fields = SettlementFields {
+        expected_cached: 0,
         request: request(u128::from(b.u64()) << 64 | u128::from(b.u8() % 6)),
         caller: caller(b.u64() % (u64::MAX - 100)),
         held: charge(held),

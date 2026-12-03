@@ -97,6 +97,7 @@ pub fn slot() -> SlotId {
 /// The attempt a test settlement came from: a miner's first attempt, nothing measured.
 pub fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
     AttemptFacts {
+        expected_cached: 0,
         attempt: AttemptNo::FIRST,
         payee: Payee::Uid(Uid::new(1)),
         slot: Some(slot),

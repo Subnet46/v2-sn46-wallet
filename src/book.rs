@@ -1236,6 +1236,7 @@ fn settle_record(
         tokens_per_sec: facts.tokens_per_sec,
         hedge: facts.hedge,
         speed: facts.speed,
+        expected_cached: facts.expected_cached,
         recovered: false,
         at: UnixMillis::new(now),
     })
