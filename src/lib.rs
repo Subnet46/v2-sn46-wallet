@@ -1,4 +1,4 @@
-//! DRAFT for review: customer money inside one router, as pure logic.
+//! Customer money inside one router, as pure logic.
 //!
 //! The design is the one experiments G and L arrived at: a router LEASES a slice of a customer's
 //! balance from the durable ledger and admits requests against it in memory; every settlement is

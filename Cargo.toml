@@ -3,13 +3,13 @@ name = "sn46-wallet"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
-description = "DRAFT: customer money in one router. Leases, holds, the settlement spool and its batch writer. No I/O."
+description = "Customer money in one router. Leases, holds, the settlement spool and its batch writer. No I/O."
 
 [lints]
 workspace = true
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 # The record checksum. Already in the tree (sn46-types, measured in experiment M).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 thiserror = "2"

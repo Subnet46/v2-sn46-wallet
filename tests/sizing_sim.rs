@@ -387,6 +387,7 @@ fn a_thousand_small_customers_strand_nothing_once_idle() {
 /// The attempt a test settlement came from: a miner's first attempt, nothing measured.
 fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
     AttemptFacts {
+        expected_cached: 0,
         attempt: AttemptNo::FIRST,
         payee: Payee::Uid(Uid::new(1)),
         slot: Some(slot),
@@ -395,5 +396,6 @@ fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
         ttft_ms: 0,
         tokens_per_sec: 0,
         hedge: sn46_types::record::HedgeRole::None,
+        speed: None,
     }
 }

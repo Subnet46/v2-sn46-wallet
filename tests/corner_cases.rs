@@ -937,12 +937,13 @@ fn record_from_a_newer_format_is_reported_not_guessed() {
     let clean = file(1, 1, &[ret(1), ret(2), ret(3)]);
     // a newer record version, correctly checksummed
     let mut newer = clean.clone();
-    newer[at(1) + 4] = 2;
+    let next = sn46_types::record::RECORD_VERSION + 1;
+    newer[at(1) + 4] = next;
     reseal(&mut newer[at(1)..at(2)]);
     let scanned = scan(&newer, Mode::Salvage, |_| {});
     assert_eq!(
         scanned.first_bad.unwrap().reason,
-        BadReason::Record(RecordError::Version { found: 2 })
+        BadReason::Record(RecordError::Version { found: next })
     );
     assert_eq!(scanned.verdict(), Verdict::NewerFormat);
     assert_eq!(seqs(&newer, Mode::Strict), vec![1]);
@@ -1493,4 +1494,18 @@ fn a_lost_hedge_gets_its_own_row_on_us_and_leaves_the_hold_to_the_winner() {
     let (a, b) = (record.fields(), won_record.fields());
     assert_ne!((a.request, a.attempt), (b.request, b.attempt), "two rows, unique on both");
     book.debug_check();
+}
+
+#[test]
+fn a_last_record_with_an_unknown_model_is_a_newer_format_not_a_torn_tail() {
+    // Codex plan review, finding 1: a router that serves a model this code does not know writes a
+    // well-sealed record with a model code it cannot read. As the last record it once read as a
+    // torn tail, so replay called the file complete and its settlement was never swept.
+    let mut bytes = file(1, 1, &[ret(1), settle_body(7, 100)]);
+    assert_eq!(bytes[at(1) + 227], 1, "the launch model's code, at byte 227");
+    bytes[at(1) + 227] = 200;
+    reseal(&mut bytes[at(1)..at(2)]);
+    let scanned = scan(&bytes, Mode::Strict, |_| {});
+    assert_eq!(scanned.first_bad.unwrap().reason, BadReason::Record(RecordError::Code));
+    assert_eq!((scanned.verdict(), scanned.yielded), (Verdict::NewerFormat, 1));
 }

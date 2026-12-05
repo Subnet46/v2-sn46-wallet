@@ -201,7 +201,9 @@ pub enum Verdict {
     TornTail,
     /// Damage followed by valid records: bit rot, or a batch torn in the middle. Tell a human.
     DamagedMiddle,
-    /// Records written by newer code. Tell a human; do not delete the file.
+    /// Records written by newer code: a newer version or kind, or a code (outcome, provider,
+    /// model) this code does not know, in a record whose checksum holds. Tell a human; do not
+    /// delete the file, and never read it as a torn tail (its settlements would be skipped).
     NewerFormat,
     /// The header is unreadable: nothing was replayed.
     Unreadable(HeaderError),
@@ -219,7 +221,9 @@ impl Scan {
         };
         if matches!(
             bad.reason,
-            BadReason::Record(RecordError::Version { .. } | RecordError::Kind { .. })
+            BadReason::Record(
+                RecordError::Version { .. } | RecordError::Kind { .. } | RecordError::Code
+            )
         ) {
             return Verdict::NewerFormat;
         }

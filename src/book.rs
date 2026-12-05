@@ -523,6 +523,10 @@ impl Hold {
 
 /// What `hold` answered.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a hold carries its rate card's provider costs; boxing would allocate per request"
+)]
 pub enum Admission {
     Held(Hold),
     /// Not enough leased money on this router. Ask `want_more`.
@@ -1231,6 +1235,8 @@ fn settle_record(
         ttft_ms: facts.ttft_ms,
         tokens_per_sec: facts.tokens_per_sec,
         hedge: facts.hedge,
+        speed: facts.speed,
+        expected_cached: facts.expected_cached,
         recovered: false,
         at: UnixMillis::new(now),
     })

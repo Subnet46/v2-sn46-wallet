@@ -97,6 +97,7 @@ pub fn slot() -> SlotId {
 /// The attempt a test settlement came from: a miner's first attempt, nothing measured.
 pub fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
     AttemptFacts {
+        expected_cached: 0,
         attempt: AttemptNo::FIRST,
         payee: Payee::Uid(Uid::new(1)),
         slot: Some(slot),
@@ -105,6 +106,7 @@ pub fn facts(slot: SlotId, provider: Provider) -> AttemptFacts {
         ttft_ms: 0,
         tokens_per_sec: 0,
         hedge: sn46_types::record::HedgeRole::None,
+        speed: None,
     }
 }
 
@@ -117,13 +119,14 @@ pub fn card(which: u8) -> RateCard {
         _ => ((0, 0, 0), (0, 0, 0)),
     };
     let rate = |(prompt, cached, completion)| PerToken { prompt, cached, completion };
-    RateCard::new(
-        RateVersion::new(u32::from(which % 3) + 1),
-        Model::DeepSeekV41Flash,
-        Rate::new(rate(price)).unwrap(),
-        Rate::new(rate(payout)).unwrap(),
-    )
-    .unwrap()
+    let (version, model) = (RateVersion::new(u32::from(which % 3) + 1), Model::DeepSeekV41Flash);
+    let (price, payout) = (Rate::new(rate(price)).unwrap(), Rate::new(rate(payout)).unwrap());
+    if payout.is_zero() {
+        // A posted payout is never zero: the free card is a cost-plus card at zero cost.
+        let costs: Vec<_> = Provider::ALL.iter().map(|p| (*p, payout)).collect();
+        return RateCard::cost_plus(version, model, price, &costs).unwrap();
+    }
+    RateCard::new(version, model, price, payout).unwrap()
 }
 
 pub fn tokens(b: &mut Bytes<'_>) -> Tokens {

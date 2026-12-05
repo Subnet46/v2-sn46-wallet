@@ -5,6 +5,7 @@
 //! strict mode it yields exactly the undamaged prefix; in salvage mode a superset of it, still in
 //! order. Replaying twice into an idempotent sink changes nothing the second time.
 
+use sn46_types::routing::SpeedStep;
 use std::collections::BTreeMap;
 
 use sn46_types::ids::{AttemptNo, CustomerId, Payee, RequestId, RouterInstance, Uid, UnixMillis};
@@ -58,6 +59,7 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         _ => [LeasePart { token: b.u64().max(1), amount: charge(charged) }, LeasePart::NONE],
     };
     let fields = SettlementFields {
+        expected_cached: 0,
         request: request(u128::from(b.u64()) << 64 | u128::from(b.u8() % 6)),
         caller: caller(b.u64() % (u64::MAX - 100)),
         held: charge(held),
@@ -88,6 +90,14 @@ pub fn settle_body(b: &mut Bytes<'_>) -> Body {
         } else {
             [HedgeRole::None, HedgeRole::Winner][usize::from(b.u8() % 2)]
         },
+        speed: [
+            None,
+            Some(SpeedStep::Half),
+            Some(SpeedStep::ThreeQuarters),
+            Some(SpeedStep::One),
+            Some(SpeedStep::OneAndAQuarter),
+            Some(SpeedStep::OneAndAHalf),
+        ][usize::from(b.u8() % 6)],
         recovered: priced == 0 && b.flag(),
         at: UnixMillis::new(b.u64()),
     };
