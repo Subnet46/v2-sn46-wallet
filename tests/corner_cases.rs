@@ -690,6 +690,30 @@ fn a_below_floor_answer_holds_the_customer_directly_until_a_grant_comes() {
 }
 
 #[test]
+fn a_direct_hold_settles_on_no_lease_and_is_reaped_by_its_age() {
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
+    let pot = Pot::cash(CustomerId::new(1));
+    assert!(matches!(book.hold(ask(1, 1, 50, 0)), Admission::Insufficient { .. }));
+    let call = book.want_more(pot, ms(0)).unwrap().call_id;
+    assert!(book.below_floor(pot, call, ms(1)));
+    // The ledger held 50 against the wallet; the book tracks it without a lease.
+    let Admission::Held(hold) = book.hold_direct(ask(1, 1, 50, 2)) else { panic!("held") };
+    book.debug_check();
+    let again = book.hold_direct(ask(1, 1, 50, 3));
+    assert!(matches!(again, Admission::Refused(HoldRefusal::DuplicateRequest)));
+    let outcome = settle(&mut book, hold, 30, 4);
+    assert_eq!(money(&outcome), (30, 0, vec![]), "charged on no lease: the ledger collects");
+    assert!(outcome.record.is_some());
+    book.debug_check();
+    // One that never settles is closed once the drain time is over, and charges nothing.
+    let Admission::Held(_) = book.hold_direct(ask(2, 1, 20, 10)) else { panic!("held") };
+    let swept = book.expire(ms(10 + config().drain_millis_max));
+    assert_eq!(swept.holds_reaped, 1);
+    assert_eq!(book.holds_open(), 0);
+    book.debug_check();
+}
+
+#[test]
 fn a_call_waits_for_its_answer_and_is_asked_again_under_the_same_id() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 7);
     let customer = CustomerId::new(1);

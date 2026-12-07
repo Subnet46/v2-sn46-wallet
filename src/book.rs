@@ -201,9 +201,12 @@ struct HoldEntry {
     pot: Pot,
     units: u64,
     /// When it was taken. A hold of nothing has no lease whose expiry could reap it (R6), so
-    /// its own age does.
+    /// its own age does; so does a direct hold.
     opened_millis: u64,
     parts: [Part; ACTIVE_LEASES_MAX],
+    /// Held by the ledger against the wallet itself (`hold_direct`), not on a lease: it has no
+    /// parts, and its settlement names no lease, so the ledger collects from cash.
+    direct: bool,
 }
 
 #[derive(Debug, Default)]
@@ -840,9 +843,40 @@ impl LeaseBook {
             account.demand.admitted(&sizing, units, now);
             parts
         };
-        let issue = self.next_issue;
+        self.issue(
+            &ask,
+            HoldEntry { issue: 0, pot, units, opened_millis: now, parts, direct: false },
+        )
+    }
+
+    /// A hold the ledger already made against the wallet (`Ledger::hold_direct`): for a customer
+    /// below the lease floor (`below_floor`), whose last cents no lease can carry. Tracked,
+    /// settled and released like any hold, but it draws on no lease: its record names none, and
+    /// the ledger frees its direct hold and collects the charge from cash. A release leaves the
+    /// ledger's hold to its expiry.
+    pub fn hold_direct(&mut self, ask: HoldRequest) -> Admission {
+        let now = self.tick(ask.now);
+        let pot = Pot { customer: ask.caller.customer, funding: ask.funding };
+        if self.holds.contains_key(&ask.request) || self.recent.contains_key(&ask.request) {
+            return Admission::Refused(HoldRefusal::DuplicateRequest);
+        }
+        if self.holds.len() >= self.config.holds_max as usize {
+            return Admission::Refused(HoldRefusal::TooManyHolds);
+        }
+        let units = units_of(ask.amount);
+        let parts = [NO_PART; ACTIVE_LEASES_MAX];
+        self.issue(
+            &ask,
+            HoldEntry { issue: 0, pot, units, opened_millis: now, parts, direct: true },
+        )
+    }
+
+    /// Enters `entry` under the next issue number and hands out its hold.
+    fn issue(&mut self, ask: &HoldRequest, mut entry: HoldEntry) -> Admission {
+        let pot = entry.pot;
+        entry.issue = self.next_issue;
         self.next_issue = self.next_issue.saturating_add(1);
-        let entry = HoldEntry { issue, pot, units, opened_millis: now, parts };
+        let issue = entry.issue;
         self.holds.insert(ask.request, entry);
         self.counters.holds_issued = self.counters.holds_issued.saturating_add(1);
         self.refresh_dirty(pot);
@@ -874,7 +908,7 @@ impl LeaseBook {
             let parts = match self.accounts.get_mut(&pot) {
                 Some(account) => account.close(&entry, charged),
                 None => {
-                    debug_assert_eq!(entry.units, 0, "only a hold of nothing has no account");
+                    debug_assert!(entry.units == 0 || entry.direct, "only these need no account");
                     [LeasePart::NONE; PARTS_MAX]
                 }
             };
@@ -1125,7 +1159,7 @@ impl LeaseBook {
     fn reap(&mut self, overdue: &BTreeSet<(Pot, u64)>, now: u64) -> u32 {
         let drain = self.config.drain_millis_max;
         let doomed_entry = |entry: &HoldEntry| {
-            if entry.units == 0 {
+            if entry.units == 0 || entry.direct {
                 return now >= entry.opened_millis.saturating_add(drain);
             }
             entry.parts.iter().any(|p| p.token != 0 && overdue.contains(&(entry.pot, p.token)))
@@ -1346,7 +1380,11 @@ impl LeaseBook {
         let mut held: BTreeMap<(Pot, u64), u128> = BTreeMap::new();
         for entry in self.holds.values() {
             let sum: u128 = entry.parts.iter().map(|p| u128::from(p.units)).sum();
-            debug_assert_eq!(sum, u128::from(entry.units), "R2: the parts are the hold");
+            let leased = if entry.direct { 0 } else { u128::from(entry.units) };
+            debug_assert_eq!(
+                sum, leased,
+                "R2: the parts are the hold, or nothing for a direct one"
+            );
             for part in entry.parts.iter().filter(|p| p.token != 0) {
                 debug_assert!(part.units > 0, "a part with a token carries money");
                 let total = held.entry((entry.pot, part.token)).or_default();
