@@ -9,7 +9,7 @@ description = "Customer money in one router. Leases, holds, the settlement spool
 workspace = true
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "c055ed6fcbb8383536310a14c5c5440799d0967a" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5786c2dc21fa60d1dd884e6cdefcb5f41fccceb4" }
 # The record checksum. Already in the tree (sn46-types, measured in experiment M).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 thiserror = "2"
