@@ -1393,6 +1393,35 @@ fn fuzz_book_model_clock_jump_seen_only_by_a_settlement() {
     ]);
 }
 
+/// `crash_recover`, found by review of the harness. Router 0 holds four queued records, two of
+/// them in a spool of two one-record segments and too young to send, one record in the waiting
+/// line and one orphan settlement it had no room for; an append then fails at once, for ever.
+/// The wind-down drained before it flushed and its clock moves only while the writer is idle,
+/// so the run never ended.
+#[test]
+fn fuzz_crash_recover_a_full_spool_of_young_records_still_winds_down() {
+    let hold = [0, 3, 1, 0, 0, 0, 0];
+    let settle = [0, 12, 0, 1, 0, 0, 0, 0, 0, 0];
+    let (sweep, poll, append) = ([0, 20], [0, 23], [0, 25]);
+    // Three holds at once, a queue of four, one record a segment, two segments, one waiting.
+    let mut data = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+    // Six holds of nothing, each reaped by the sweep: their settlements are orphans.
+    for _ in 0..2 {
+        data.extend([hold, hold, hold].concat());
+        data.extend(sweep);
+    }
+    data.extend([settle; 4].concat());
+    data.extend([poll, append, poll, append].concat());
+    data.extend([settle; 2].concat());
+    harness::world::run(&data);
+}
+
+#[test]
+#[should_panic(expected = "in no spool file of this router")]
+fn the_harness_takes_no_other_router_s_record_for_a_durable_ticket() {
+    harness::world::judge_a_router_by_another_s_durable_mark();
+}
+
 /// What the `crash_recover` corpus reaches, summed. Ignored by default (it needs a corpus):
 /// `cargo test -p sn46-wallet corpus_reaches -- --ignored --nocapture`.
 #[test]
@@ -1409,6 +1438,9 @@ fn corpus_reaches_the_hard_cases() {
     assert!(total.crashes > 0 && total.torn_appends > 0 && total.recoveries > 0);
     assert!(total.orphans > 0 && total.spanning > 0 && total.reaped > 0);
     assert!(total.ledger_duplicates > 0 && total.ledger_conflicts > 0);
+    assert!(total.no_room > 0, "the wallet's waiting line was met full");
+    assert!(total.grants_parked > 0, "a grant came while the line was full");
+    assert!(total.parked_grants_shown > 0, "a parked grant was shown in the end");
 }
 
 /// Debugging aid: `ARTIFACT=book_model:path cargo test -p sn46-wallet replay_artifact`.
