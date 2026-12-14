@@ -7,7 +7,7 @@
 //! once the failures stop everything pushed reaches the ledger exactly once, in order.
 
 use sn46_types::ids::{CustomerId, RouterInstance, UnixMillis};
-use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
+use sn46_wallet::batch::{Action, BatchConfig, Batcher, LAST_SEQ, Range};
 use sn46_wallet::record::{Body, LeaseReturn, LeaseReturnFields, Seq, SpoolRecord};
 use sn46_wallet::spool::{Segments, SegmentsConfig};
 
@@ -239,8 +239,8 @@ pub fn run(data: &[u8]) {
         SegmentsConfig { segment_records_max: per_segment, segments_max: 2 + b.below(3) as u32 };
     let base = match b.u8() % 3 {
         0 => 1,
-        1 => u64::MAX - 1_000 - b.below(200),
-        _ => b.u64().clamp(1, u64::MAX - 1_000),
+        1 => LAST_SEQ - 1_000 - b.below(200),
+        _ => b.u64().clamp(1, LAST_SEQ - 1_000),
     };
     let mut run = Run {
         batcher: Batcher::new(config, Seq::new(base)),

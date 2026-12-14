@@ -13,7 +13,7 @@ use sn46_types::ids::{CustomerId, Provider, RouterInstance, UnixMillis};
 use sn46_types::money::{Funding, Lease};
 use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::units::Tokens;
-use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
+use sn46_wallet::batch::{Action, BatchConfig, Batcher, LAST_SEQ, Range};
 use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
@@ -1241,6 +1241,49 @@ fn settlement_of_an_admitted_hold_always_has_a_place_and_spare_records_wait() {
     }
     assert!(!batcher.can_admit(0), "the queue is full: admission stops, settlement never did");
     assert!(batcher.push_spare(ret(1), 0, ms(0)).is_err());
+}
+
+#[test]
+fn no_place_is_promised_once_the_sequence_numbers_are_spent() {
+    // One number is left. It was promised to no hold yet, so one hold may be admitted, and then
+    // none: a second settlement would have found the queue with room and no number to give.
+    let mut batcher = Batcher::new(batch_config(), Seq::new(LAST_SEQ));
+    assert!(batcher.can_admit(0));
+    assert!(!batcher.can_admit(1), "the last number is the open hold's");
+    assert!(batcher.push_spare(ret(1), 1, ms(0)).is_err(), "nor is it a spare one");
+    assert_eq!(batcher.push_reserved(ret(1), ms(0)), Ok(Seq::new(LAST_SEQ)));
+    assert!(!batcher.can_admit(0), "the numbers are spent");
+    assert!(batcher.push_spare(ret(2), 0, ms(0)).is_err());
+    batcher.debug_check();
+}
+
+/// Codex pass 3: `u64::MAX` was a usable number, but the spool cannot acknowledge a record
+/// carrying it (a segment's end saturates there); pass 4: nor can the ledger store one past
+/// `i64::MAX`. The last number goes through the spool's
+/// bookkeeping like any other: placed, acknowledged, its segment deleted once it is not the open
+/// one.
+#[test]
+fn the_last_sequence_number_is_placed_acknowledged_and_deleted_through_the_spool() {
+    let mut batcher = Batcher::new(batch_config(), Seq::new(LAST_SEQ));
+    let config = SegmentsConfig { segment_records_max: 1, segments_max: 2 };
+    let mut segments = Segments::new(config, Seq::new(LAST_SEQ));
+    let seq = batcher.push_reserved(ret(1), ms(0)).unwrap();
+    assert_eq!(batcher.numbers_left(), 0);
+    // Codex pass 4: the ledger stores a record's number as a signed 64-bit integer, so a return
+    // given the last number must convert, or its delivery and replay would fail for ever.
+    assert!(i64::try_from(seq.get()).is_ok(), "the ledger can store the last number");
+    assert_eq!(segments.next_seq(), seq, "the spool expects the number the batcher gave");
+    let placed = segments.place(seq).unwrap();
+    assert!(placed.opens_segment);
+    assert_eq!(segments.next_seq(), Seq::new(LAST_SEQ + 1), "the number after the last one");
+    segments.ack(seq);
+    assert_eq!(segments.acked(), seq, "the last record is acknowledged");
+    assert_eq!(segments.pop_deletable(), None, "the open segment is kept");
+    // Nothing past it is a record's number: a queue that would give one next takes nothing.
+    let mut past = Batcher::new(batch_config(), Seq::new(LAST_SEQ + 1));
+    assert_eq!(past.numbers_left(), 0);
+    assert!(!past.can_admit(0));
+    assert!(past.push_spare(ret(2), 0, ms(0)).is_err());
 }
 
 #[test]

@@ -28,6 +28,10 @@ use sn46_types::ids::UnixMillis;
 
 use crate::record::{Body, Seq, SpoolRecord};
 
+/// The highest sequence number a record may carry (see [`Batcher::numbers_left`]): the ledger
+/// stores a record's number as a signed 64-bit integer, so none above `i64::MAX` is ever given.
+pub const LAST_SEQ: u64 = i64::MAX.unsigned_abs();
+
 /// Limits and timings of the writer. Passed explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchConfig {
@@ -190,10 +194,19 @@ impl Batcher {
     }
 
     /// Rule R10: may one more hold be admitted, given the holds already open? Each open hold
-    /// owns a place in the queue for its settlement.
+    /// owns a place in the queue for its settlement, and a place is a sequence number too: once
+    /// the numbers left are all promised, nothing more is admitted.
     pub fn can_admit(&self, holds_open: u32) -> bool {
         let reserved = u64::from(self.queued()).saturating_add(u64::from(holds_open));
-        reserved < u64::from(self.config.queue_max)
+        reserved < u64::from(self.config.queue_max) && self.numbers_left() > u64::from(holds_open)
+    }
+
+    /// Sequence numbers no record has taken yet. They are never given again: at 0 this queue
+    /// takes nothing more, whatever the ledger acknowledges. Past [`LAST_SEQ`] no number is a
+    /// record's: the ledger could not store it, and a spool segment's end is the number after its
+    /// last record, which must exist.
+    pub fn numbers_left(&self) -> u64 {
+        LAST_SEQ.saturating_sub(self.newest())
     }
 
     /// Queue the settlement of a hold that was open: its place was reserved when the hold was
