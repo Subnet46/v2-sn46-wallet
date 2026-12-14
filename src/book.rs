@@ -54,7 +54,8 @@ pub const LEASES_PER_CUSTOMER_MAX: usize = 16;
 /// Lease calls retired unanswered that the book remembers, so a grant that still turns up for
 /// one is given back whole instead of stranding its money at the ledger. Beyond this many the
 /// oldest is forgotten: a grant for it is refused as a repeat, and the ledger's sweeper takes the
-/// lease back when its lifetime ends.
+/// lease back when its lifetime ends. A grant the caller could not show yet is remembered apart
+/// (`LeaseBook::hold_call`), so this limit never decides its fate.
 pub const RETIRED_CALLS_MAX: usize = 4_096;
 
 /// After the ledger granted nothing at all, the ask interval is this many times longer.
@@ -324,17 +325,20 @@ impl Account {
     }
 
     /// Take a lease that answers this account's call: R4, the short-grant wait, R5's margin and
-    /// the lease limits. A refusal says whether the lease must go back whole.
+    /// the lease limits. `kept_millis` of its lifetime ran before it was shown. A refusal says
+    /// whether the lease must go back whole.
     fn admit(
         &mut self,
         lease: Lease,
+        kept_millis: u64,
         now: u64,
         config: &BookConfig,
     ) -> Result<Granted, (GrantRefusal, bool)> {
         if lease.token <= self.token_high {
             return Err((GrantRefusal::StaleToken, false));
         }
-        let expires_at_millis = now.saturating_add(u64::from(lease.lifetime_millis));
+        let left_millis = u64::from(lease.lifetime_millis).saturating_sub(kept_millis);
+        let expires_at_millis = now.saturating_add(left_millis);
         // A grant means the balance recovered: back to leases.
         self.direct_until_millis = 0;
         self.token_high = lease.token;
@@ -465,6 +469,9 @@ pub enum HoldRefusal {
     DuplicateRequest,
     /// `holds_max` holds are open.
     TooManyHolds,
+    /// R10: the settlement queue has no place to promise this hold. Only from
+    /// [`crate::wallet::Wallet::hold`]; the book alone does not know the queue.
+    NoSettlementPlace,
 }
 
 /// Money set aside for one request. Not `Clone`, and issued only by [`LeaseBook::hold`]: the only
@@ -669,6 +676,13 @@ pub struct LeaseBook {
     /// Calls retired unanswered, and whose they were, up to `RETIRED_CALLS_MAX`, oldest first by
     /// id (ids only rise).
     retired_calls: BTreeMap<u64, Pot>,
+    /// Calls answered while the caller had no room to show the grant (`hold_call`), and whose
+    /// they were, until the grant is shown: its first showing is told from a repeat by this, not
+    /// by `retired_calls`, which may forget the call meanwhile. No call is opened while one is
+    /// here, so it holds at most the calls that were open together: one per account. With each,
+    /// the book's clock when the grant was first held back: its lifetime runs from then on the
+    /// book's clock too, whatever the caller's clock does meanwhile (R9).
+    held_calls: BTreeMap<u64, (Pot, u64)>,
     /// Customers with something for `take_returns`.
     dirty: BTreeSet<Pot>,
     now_millis: u64,
@@ -690,6 +704,7 @@ impl LeaseBook {
             recent: BTreeMap::new(),
             recent_order: VecDeque::new(),
             retired_calls: BTreeMap::new(),
+            held_calls: BTreeMap::new(),
             next_call: first_call,
             next_issue: 1,
             dirty: BTreeSet::new(),
@@ -702,6 +717,12 @@ impl LeaseBook {
     fn tick(&mut self, now: UnixMillis) -> u64 {
         self.now_millis = self.now_millis.max(now.get());
         self.now_millis
+    }
+
+    /// Shows the book a time and does nothing else: the wallet's calls that carry a time the
+    /// book's own do not take (a release, a writer's poll) still move its clock (R9).
+    pub(crate) fn see(&mut self, now: UnixMillis) {
+        let _ = self.tick(now);
     }
 
     fn refresh_dirty(&mut self, pot: Pot) {
@@ -751,6 +772,10 @@ impl LeaseBook {
     fn take_call(&mut self, lease: &Lease) -> Result<(), GrantRefusal> {
         let next = self.next_call;
         let pot = Pot::of_lease(lease);
+        let held = self.held_calls.get(&lease.call_id).is_some_and(|(held, _)| *held == pot);
+        if held {
+            self.held_calls.remove(&lease.call_id);
+        }
         let account = self.accounts.get_mut(&pot);
         match account {
             Some(account) if account.pending_call == Some(lease.call_id) => {
@@ -761,15 +786,57 @@ impl LeaseBook {
                 self.retired_calls.remove(&lease.call_id);
                 Err(GrantRefusal::RetiredCall)
             }
+            // Its first showing, after the call was retired and forgotten while it waited.
+            _ if held => Err(GrantRefusal::RetiredCall),
             _ if lease.call_id < next => Err(GrantRefusal::RepeatedCall),
             _ => Err(GrantRefusal::UnaskedCall),
         }
     }
 
-    /// Take a lease the ledger granted.
-    pub fn grant(&mut self, lease: Lease, now: UnixMillis) -> Granted {
+    /// The caller has `lease`, the answer to one of this book's calls, and no room to show it
+    /// yet: its call is remembered as unshown until it is, whatever `retired_calls` forgets, so
+    /// its first showing is taken or goes back whole and never counts as a repeat. A lease for
+    /// a call already answered (a repeat) or never asked changes nothing. Until it is shown no
+    /// lease call is opened (`want_more`, `ask`). `now` is when it could not be shown: its time
+    /// held back counts from then on the book's clock, never from an older time the book saw.
+    pub fn hold_call(&mut self, lease: &Lease, now: UnixMillis) {
         let now = self.tick(now);
-        let outcome = self.grant_inner(lease, now);
+        let (call, pot) = (lease.call_id, Pot::of_lease(lease));
+        let pending = self.accounts.get(&pot).is_some_and(|a| a.pending_call == Some(call));
+        if lease.token != 0 && (pending || self.retired_calls.get(&call) == Some(&pot)) {
+            let _ = self.held_calls.entry(call).or_insert((pot, now));
+        }
+    }
+
+    /// Whether a new lease call may be opened: not while a grant waits to be shown, so the
+    /// grants held are at most the calls that were open together.
+    fn may_open(&self, account: Option<&Account>) -> bool {
+        self.held_calls.is_empty() || account.is_some_and(|a| a.pending_call.is_some())
+    }
+
+    /// Take a lease the ledger granted, received now.
+    pub fn grant(&mut self, lease: Lease, now: UnixMillis) -> Granted {
+        self.grant_received(lease, now, now)
+    }
+
+    /// Take a lease the caller received at `received` and could not show before `now`. Its
+    /// lifetime ran meanwhile (O3: it counts from the moment the router receives the lease): what
+    /// is left of it is counted from now, and a lease with none left goes back whole.
+    pub fn grant_received(
+        &mut self,
+        lease: Lease,
+        received: UnixMillis,
+        now: UnixMillis,
+    ) -> Granted {
+        // Measured on the clock as shown, like the ask interval: both times are the caller's.
+        let kept_raw = now.get().saturating_sub(received.get());
+        let now = self.tick(now);
+        // A grant held back is also measured on the book's clock from when it was: a clock that
+        // stepped back meanwhile does not give it back the time it was kept.
+        let pot = Pot::of_lease(&lease);
+        let parked = self.held_calls.get(&lease.call_id).filter(|(held, _)| *held == pot);
+        let kept_millis = parked.map_or(kept_raw, |(_, at)| kept_raw.max(now.saturating_sub(*at)));
+        let outcome = self.grant_inner(lease, kept_millis, now);
         if matches!(outcome, Granted::Refused { .. }) {
             self.counters.grants_refused = self.counters.grants_refused.saturating_add(1);
         }
@@ -778,7 +845,7 @@ impl LeaseBook {
         outcome
     }
 
-    fn grant_inner(&mut self, lease: Lease, now: u64) -> Granted {
+    fn grant_inner(&mut self, lease: Lease, kept_millis: u64, now: u64) -> Granted {
         let router = self.router;
         let refuse = |reason, returnable: bool| {
             let whole = LeaseReturnFields {
@@ -805,7 +872,7 @@ impl LeaseBook {
             debug_assert!(false, "an awaited call has an account");
             return refuse(GrantRefusal::UnaskedCall, false);
         };
-        match account.admit(lease, now, &config) {
+        match account.admit(lease, kept_millis, now, &config) {
             Ok(granted) => granted,
             Err((reason, returnable)) => refuse(reason, returnable),
         }
@@ -854,14 +921,24 @@ impl LeaseBook {
     /// The open hold this value stands for, removed from the book, if there is one. A hold whose
     /// customer or amount differs from the book's is not ours (rule R3).
     fn take_entry(&mut self, hold: &HeldTerms) -> Option<HoldEntry> {
-        let entry = self.holds.get(&hold.request())?;
-        let same = entry.issue == hold.issue()
-            && entry.pot == Pot::of_terms(hold)
-            && entry.units == units_of(hold.amount());
-        if !same {
+        if !self.is_open(hold) {
             return None;
         }
         self.holds.remove(&hold.request())
+    }
+
+    fn is_open(&self, hold: &HeldTerms) -> bool {
+        self.holds.get(&hold.request()).is_some_and(|entry| {
+            entry.issue == hold.issue()
+                && entry.pot == Pot::of_terms(hold)
+                && entry.units == units_of(hold.amount())
+        })
+    }
+
+    /// Whether `settle` would take this settlement as an orphan (R8): no open hold matches it
+    /// and no result is stored for it. Its record then has no reserved place in the queue (R10).
+    pub(crate) fn is_orphan(&self, settlement: &Settlement) -> bool {
+        !self.is_open(settlement.terms()) && !self.recent.contains_key(&settlement.request())
     }
 
     /// Close a request that produced output. Always succeeds (rule R8).
@@ -989,6 +1066,9 @@ impl LeaseBook {
         let shown = now.get();
         let now = self.tick(now);
         let sizing = self.config.sizing;
+        if !self.may_open(self.accounts.get(&pot)) {
+            return None;
+        }
         let account = self.accounts.get_mut(&pot)?;
         if account.leases.len() >= LEASES_PER_CUSTOMER_MAX {
             return None;
@@ -1052,6 +1132,9 @@ impl LeaseBook {
     /// opened after a quiet spell is not retired at once.
     pub fn ask(&mut self, pot: Pot, now: UnixMillis) -> Option<u64> {
         let now = self.tick(now);
+        if !self.may_open(self.accounts.get(&pot)) {
+            return None;
+        }
         let mut next_call = self.next_call;
         let call_id = self.account_or_new(pot)?.open_call(&mut next_call, now);
         self.next_call = next_call;
@@ -1326,6 +1409,7 @@ impl LeaseBook {
         debug_assert!(self.recent.len() <= self.config.settled_recent_max as usize);
         debug_assert!(self.retired_calls.len() <= RETIRED_CALLS_MAX);
         debug_assert!(self.retired_calls.keys().all(|&call| call < self.next_call));
+        debug_assert!(self.held_calls.keys().all(|&call| call < self.next_call));
         debug_assert_eq!(self.recent.len(), self.recent_order.len());
         let c = &self.counters;
         let closed =

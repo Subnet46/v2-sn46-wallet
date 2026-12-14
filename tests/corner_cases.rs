@@ -427,6 +427,19 @@ fn grant_already_expired_comes_back_whole() {
     assert_eq!(grant(&mut book, lease(1, 2, 80, 101), ms(1_000)), Granted::Accepted);
 }
 
+/// Codex pass 4: a grant held back was measured from the book's last clock reading, not from
+/// when it was held, so one asked at 0, received at 800 and shown at 1,100 counted 1,100 ms of
+/// its 1,000 and was refused with 700 ms left.
+#[test]
+fn a_held_grant_counts_from_when_it_was_held_not_from_the_books_last_time() {
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let mut lease = lease(1, 1, 80, 1_000);
+    lease.call_id = book.ask(Pot::of_lease(&lease), ms(0)).expect("a call is opened");
+    book.hold_call(&lease, ms(800));
+    assert_eq!(book.grant_received(lease, ms(800), ms(1_100)), Granted::Accepted);
+    assert_eq!(available(&book, 1), 80);
+}
+
 #[test]
 fn third_active_lease_retires_the_oldest() {
     let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);

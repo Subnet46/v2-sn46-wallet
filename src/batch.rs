@@ -20,7 +20,8 @@
 //! every hold already open. `push` then cannot fail for them (fuzzed, targets `batcher` and
 //! `crash_recover`). Records that had no hold (a return, an orphan settlement) go through
 //! `push_spare`, which never takes a reserved place: a return simply stays in the book until
-//! there is room, and an orphan settlement waits in its own task and tries again.
+//! there is room, and an orphan settlement waits in the wallet's first-in-first-out line
+//! ([`crate::wallet`]).
 
 use std::collections::VecDeque;
 
