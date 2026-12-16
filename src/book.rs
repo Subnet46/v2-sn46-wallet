@@ -32,6 +32,7 @@
 //!   Admission, settlement, returns and asking for more all carry on.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 
 use sn46_types::ids::{CustomerId, RequestId, RouterInstance, UnixMillis};
 use sn46_types::money::{Funding, HeldTerms, Lease, Settled};
@@ -685,6 +686,9 @@ pub struct LeaseBook {
     held_calls: BTreeMap<u64, (Pot, u64)>,
     /// Customers with something for `take_returns`.
     dirty: BTreeSet<Pot>,
+    /// The pot `take_returns` served last: the next take starts after it, so a capped take does
+    /// not always begin at the lowest pot.
+    returned_last: Option<Pot>,
     now_millis: u64,
     counters: Counters,
 }
@@ -708,6 +712,7 @@ impl LeaseBook {
             next_call: first_call,
             next_issue: 1,
             dirty: BTreeSet::new(),
+            returned_last: None,
             now_millis: 0,
             counters: Counters::default(),
         }
@@ -1231,7 +1236,13 @@ impl LeaseBook {
         let at = UnixMillis::new(self.now_millis);
         let mut taken = 0u32;
         while taken < max {
-            let Some(&pot) = self.dirty.first() else { break };
+            // Round the pots from the one after the last served: a capped take, ended before
+            // the highest, goes on there next time, however often the lower ones owe again.
+            let after = self.returned_last.and_then(|last| {
+                self.dirty.range((Bound::Excluded(last), Bound::Unbounded)).next()
+            });
+            let Some(&pot) = after.or_else(|| self.dirty.first()) else { break };
+            self.returned_last = Some(pot);
             let Some(account) = self.accounts.get_mut(&pot) else {
                 debug_assert!(false, "a dirty pot has an account");
                 self.dirty.remove(&pot);

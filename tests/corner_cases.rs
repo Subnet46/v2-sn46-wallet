@@ -134,6 +134,14 @@ fn returns(book: &mut LeaseBook) -> Vec<(u64, u64, u64, bool)> {
         .collect()
 }
 
+/// A lease granted to every pot in `pots` and given straight back: each owes one return.
+fn owe_returns(book: &mut LeaseBook, pots: std::ops::Range<u64>, token: u64) {
+    for customer in pots {
+        assert_eq!(grant(book, lease(customer, token, 5, 60_000), ms(0)), Granted::Accepted);
+        assert_eq!(book.give_back(Pot::cash(CustomerId::new(customer))), charge(5));
+    }
+}
+
 fn available(book: &LeaseBook, customer: u64) -> u128 {
     book.available(Pot::cash(CustomerId::new(customer)))
 }
@@ -1254,6 +1262,26 @@ fn settlement_of_an_admitted_hold_always_has_a_place_and_spare_records_wait() {
     }
     assert!(!batcher.can_admit(0), "the queue is full: admission stops, settlement never did");
     assert!(batcher.push_spare(ret(1), 0, ms(0)).is_err());
+}
+
+#[test]
+fn a_capped_take_of_returns_does_not_starve_the_higher_pots() {
+    // Codex pass 3: every take began at the lowest pot. With 256 lower pots owing again before
+    // each take of at most 256, pot 257's return never left the book.
+    let mut book =
+        LeaseBook::new(BookConfig { customers_max: 300, ..config() }, RouterInstance::new(1), 1);
+    owe_returns(&mut book, 0..257, 1);
+    let mut out = Vec::new();
+    for token in 2..4 {
+        out.clear();
+        assert_eq!(book.take_returns(256, &mut out), 256);
+        if out.iter().any(|r| r.fields().customer == CustomerId::new(256)) {
+            return;
+        }
+        // The lower pots owe again before the next take.
+        owe_returns(&mut book, 0..256, token);
+    }
+    panic!("pot 256's return was never taken");
 }
 
 #[test]

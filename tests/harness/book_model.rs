@@ -179,6 +179,8 @@ struct Model {
     /// The issue number of the last hold admitted.
     issued: u64,
     now: u64,
+    /// The pot `take_returns` served last: the next take starts after it.
+    returned_last: Option<u64>,
 }
 
 impl Model {
@@ -491,7 +493,19 @@ impl Model {
     /// (customer, token, amount, last), in the order the book hands them out.
     fn take_returns(&mut self, max: u32) -> Vec<(u64, u64, u64, bool)> {
         let mut out = Vec::new();
-        for (&customer, account) in &mut self.accounts {
+        // The pots that owe, from the one after the last served, round to the start.
+        let owing = |a: &MAccount| a.leases.iter().any(|l| l.pending());
+        let keys: Vec<u64> =
+            self.accounts.iter().filter(|(_, a)| owing(a)).map(|(k, _)| *k).collect();
+        let after = |k: &&u64| self.returned_last.is_some_and(|last| **k > last);
+        let order: Vec<u64> =
+            keys.iter().filter(after).chain(keys.iter().filter(|k| !after(k))).copied().collect();
+        for customer in order {
+            if out.len() as u32 >= max {
+                break;
+            }
+            self.returned_last = Some(customer);
+            let account = self.accounts.get_mut(&customer).unwrap();
             let mut index = 0;
             while index < account.leases.len() && (out.len() as u32) < max {
                 let lease = &mut account.leases[index];
@@ -861,6 +875,7 @@ pub fn run(data: &[u8]) {
             retired: BTreeMap::new(),
             issued: 0,
             now: 0,
+            returned_last: None,
         },
         eye: LedgerEye::default(),
         open: Vec::new(),
