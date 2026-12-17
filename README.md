@@ -12,6 +12,8 @@ No I/O: the clock is an argument, the spool is a byte slice, the ledger is the c
   replay that survives torn tails and corruption.
 - `batch::Batcher`: the batch writer as a state machine; settlements and lease returns travel in one
   order, so a return never overtakes the charges before it.
+- `wallet::Wallet`: the book and the batcher as one value, with the line of records that wait for
+  a spare place in the queue. What a router drives; it does the file and network I/O itself.
 
 ## Build and test
 

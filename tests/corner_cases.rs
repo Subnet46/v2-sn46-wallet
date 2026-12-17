@@ -13,7 +13,7 @@ use sn46_types::ids::{CustomerId, Provider, RouterInstance, UnixMillis};
 use sn46_types::money::{Funding, Lease};
 use sn46_types::outcome::{FaultSide, Served};
 use sn46_types::units::Tokens;
-use sn46_wallet::batch::{Action, BatchConfig, Batcher, Range};
+use sn46_wallet::batch::{Action, BatchConfig, Batcher, LAST_SEQ, Range};
 use sn46_wallet::book::Hold;
 use sn46_wallet::book::{
     Admission, BookConfig, GrantRefusal, Granted, HoldRefusal, HoldRequest,
@@ -132,6 +132,14 @@ fn returns(book: &mut LeaseBook) -> Vec<(u64, u64, u64, bool)> {
         .map(|r| r.fields())
         .map(|f| (f.customer.get(), f.token, f.amount.units().get(), f.last))
         .collect()
+}
+
+/// A lease granted to every pot in `pots` and given straight back: each owes one return.
+fn owe_returns(book: &mut LeaseBook, pots: std::ops::Range<u64>, token: u64) {
+    for customer in pots {
+        assert_eq!(grant(book, lease(customer, token, 5, 60_000), ms(0)), Granted::Accepted);
+        assert_eq!(book.give_back(Pot::cash(CustomerId::new(customer))), charge(5));
+    }
 }
 
 fn available(book: &LeaseBook, customer: u64) -> u128 {
@@ -425,6 +433,19 @@ fn grant_already_expired_comes_back_whole() {
     let f = back.fields();
     assert_eq!((f.token, f.amount, f.last), (1, charge(80), true));
     assert_eq!(grant(&mut book, lease(1, 2, 80, 101), ms(1_000)), Granted::Accepted);
+}
+
+/// Codex pass 4: a grant held back was measured from the book's last clock reading, not from
+/// when it was held, so one asked at 0, received at 800 and shown at 1,100 counted 1,100 ms of
+/// its 1,000 and was refused with 700 ms left.
+#[test]
+fn a_held_grant_counts_from_when_it_was_held_not_from_the_books_last_time() {
+    let mut book = LeaseBook::new(config(), RouterInstance::new(1), 1);
+    let mut lease = lease(1, 1, 80, 1_000);
+    lease.call_id = book.ask(Pot::of_lease(&lease), ms(0)).expect("a call is opened");
+    book.hold_call(&lease, ms(800));
+    assert_eq!(book.grant_received(lease, ms(800), ms(1_100)), Granted::Accepted);
+    assert_eq!(available(&book, 1), 80);
 }
 
 #[test]
@@ -1244,6 +1265,69 @@ fn settlement_of_an_admitted_hold_always_has_a_place_and_spare_records_wait() {
 }
 
 #[test]
+fn a_capped_take_of_returns_does_not_starve_the_higher_pots() {
+    // Codex pass 3: every take began at the lowest pot. With 256 lower pots owing again before
+    // each take of at most 256, pot 257's return never left the book.
+    let mut book =
+        LeaseBook::new(BookConfig { customers_max: 300, ..config() }, RouterInstance::new(1), 1);
+    owe_returns(&mut book, 0..257, 1);
+    let mut out = Vec::new();
+    for token in 2..4 {
+        out.clear();
+        assert_eq!(book.take_returns(256, &mut out), 256);
+        if out.iter().any(|r| r.fields().customer == CustomerId::new(256)) {
+            return;
+        }
+        // The lower pots owe again before the next take.
+        owe_returns(&mut book, 0..256, token);
+    }
+    panic!("pot 256's return was never taken");
+}
+
+#[test]
+fn no_place_is_promised_once_the_sequence_numbers_are_spent() {
+    // One number is left. It was promised to no hold yet, so one hold may be admitted, and then
+    // none: a second settlement would have found the queue with room and no number to give.
+    let mut batcher = Batcher::new(batch_config(), Seq::new(LAST_SEQ));
+    assert!(batcher.can_admit(0));
+    assert!(!batcher.can_admit(1), "the last number is the open hold's");
+    assert!(batcher.push_spare(ret(1), 1, ms(0)).is_err(), "nor is it a spare one");
+    assert_eq!(batcher.push_reserved(ret(1), ms(0)), Ok(Seq::new(LAST_SEQ)));
+    assert!(!batcher.can_admit(0), "the numbers are spent");
+    assert!(batcher.push_spare(ret(2), 0, ms(0)).is_err());
+    batcher.debug_check();
+}
+
+/// Codex pass 3: `u64::MAX` was a usable number, but the spool cannot acknowledge a record
+/// carrying it (a segment's end saturates there); pass 4: nor can the ledger store one past
+/// `i64::MAX`. The last number goes through the spool's
+/// bookkeeping like any other: placed, acknowledged, its segment deleted once it is not the open
+/// one.
+#[test]
+fn the_last_sequence_number_is_placed_acknowledged_and_deleted_through_the_spool() {
+    let mut batcher = Batcher::new(batch_config(), Seq::new(LAST_SEQ));
+    let config = SegmentsConfig { segment_records_max: 1, segments_max: 2 };
+    let mut segments = Segments::new(config, Seq::new(LAST_SEQ));
+    let seq = batcher.push_reserved(ret(1), ms(0)).unwrap();
+    assert_eq!(batcher.numbers_left(), 0);
+    // Codex pass 4: the ledger stores a record's number as a signed 64-bit integer, so a return
+    // given the last number must convert, or its delivery and replay would fail for ever.
+    assert!(i64::try_from(seq.get()).is_ok(), "the ledger can store the last number");
+    assert_eq!(segments.next_seq(), seq, "the spool expects the number the batcher gave");
+    let placed = segments.place(seq).unwrap();
+    assert!(placed.opens_segment);
+    assert_eq!(segments.next_seq(), Seq::new(LAST_SEQ + 1), "the number after the last one");
+    segments.ack(seq);
+    assert_eq!(segments.acked(), seq, "the last record is acknowledged");
+    assert_eq!(segments.pop_deletable(), None, "the open segment is kept");
+    // Nothing past it is a record's number: a queue that would give one next takes nothing.
+    let mut past = Batcher::new(batch_config(), Seq::new(LAST_SEQ + 1));
+    assert_eq!(past.numbers_left(), 0);
+    assert!(!past.can_admit(0));
+    assert!(past.push_spare(ret(2), 0, ms(0)).is_err());
+}
+
+#[test]
 fn reports_that_match_nothing_in_flight_change_nothing() {
     let mut batcher = durable(2);
     assert!(batcher.send_done(range(1, 2)).is_err(), "nothing was sent");
@@ -1337,6 +1421,35 @@ fn fuzz_book_model_clock_jump_seen_only_by_a_settlement() {
     ]);
 }
 
+/// `crash_recover`, found by review of the harness. Router 0 holds four queued records, two of
+/// them in a spool of two one-record segments and too young to send, one record in the waiting
+/// line and one orphan settlement it had no room for; an append then fails at once, for ever.
+/// The wind-down drained before it flushed and its clock moves only while the writer is idle,
+/// so the run never ended.
+#[test]
+fn fuzz_crash_recover_a_full_spool_of_young_records_still_winds_down() {
+    let hold = [0, 3, 1, 0, 0, 0, 0];
+    let settle = [0, 12, 0, 1, 0, 0, 0, 0, 0, 0];
+    let (sweep, poll, append) = ([0, 20], [0, 23], [0, 25]);
+    // Three holds at once, a queue of four, one record a segment, two segments, one waiting.
+    let mut data = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0];
+    // Six holds of nothing, each reaped by the sweep: their settlements are orphans.
+    for _ in 0..2 {
+        data.extend([hold, hold, hold].concat());
+        data.extend(sweep);
+    }
+    data.extend([settle; 4].concat());
+    data.extend([poll, append, poll, append].concat());
+    data.extend([settle; 2].concat());
+    harness::world::run(&data);
+}
+
+#[test]
+#[should_panic(expected = "in no spool file of this router")]
+fn the_harness_takes_no_other_router_s_record_for_a_durable_ticket() {
+    harness::world::judge_a_router_by_another_s_durable_mark();
+}
+
 /// What the `crash_recover` corpus reaches, summed. Ignored by default (it needs a corpus):
 /// `cargo test -p sn46-wallet corpus_reaches -- --ignored --nocapture`.
 #[test]
@@ -1353,6 +1466,9 @@ fn corpus_reaches_the_hard_cases() {
     assert!(total.crashes > 0 && total.torn_appends > 0 && total.recoveries > 0);
     assert!(total.orphans > 0 && total.spanning > 0 && total.reaped > 0);
     assert!(total.ledger_duplicates > 0 && total.ledger_conflicts > 0);
+    assert!(total.no_room > 0, "the wallet's waiting line was met full");
+    assert!(total.grants_parked > 0, "a grant came while the line was full");
+    assert!(total.parked_grants_shown > 0, "a parked grant was shown in the end");
 }
 
 /// Debugging aid: `ARTIFACT=book_model:path cargo test -p sn46-wallet replay_artifact`.

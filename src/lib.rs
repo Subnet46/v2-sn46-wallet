@@ -12,6 +12,8 @@
 //! - [`spool`]: segment files, replay that survives torn tails and corruption, rotation and the
 //!   watermark.
 //! - [`batch`]: the batch writer as a state machine: records in, appends and batches out.
+//! - [`wallet`]: [`wallet::Wallet`], the book and the batch writer composed under the rules that
+//!   tie them together. A router drives this one value and does the file and network I/O.
 //!
 //! The one channel from a router to the ledger is the spool. Settlements AND returns of unused
 //! lease money travel in it, in one order, so the ledger never sees a return overtake the charges
@@ -22,6 +24,7 @@ pub mod batch;
 pub mod book;
 pub mod sizing;
 pub mod spool;
+pub mod wallet;
 
 pub use sn46_types::record;
 
